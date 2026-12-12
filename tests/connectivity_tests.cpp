@@ -1,3 +1,4 @@
+#include "windows/reports.h"
 #include <QFile>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -21,12 +22,37 @@ using namespace tf;
 
 class ConnectivityTests : public QObject {
     Q_OBJECT
-    Q_CLASSINFO("dev", "settingsRoundTripAndDefaults contactsCalibrationPersists linkPacketCodecRoundTrip "
+    Q_CLASSINFO("dev", "settingsRoundTripAndDefaults contactsCalibrationPersists hybridTouchpadReport linkPacketCodecRoundTrip "
                        "linkTwoPeersSyncTempoOnLoopback studioLinkSyncAlignsPhase midiRouterMpeExpressionAndClock "
                        "sessionMidiInputPlaysDrumsAndLead collectAndSaveBundlesLocalSample "
                        "samplerUrlAutoRedownloadsWhenCacheMissing")
 
 private slots:
+    void hybridTouchpadReport() {
+        ContactReports reports;
+        QVERIFY(reports.begin(3, 100, 1.0));
+        reports.slot();
+        reports.touch(Touch{12});
+        QVERIFY(!reports.begin(0, 100, 1.1));
+        reports.slot(); // A lifted slot contributes no touch.
+        reports.slot();
+        reports.touch(Touch{19});
+        QCOMPARE(reports.remaining, 0u);
+        QCOMPARE(reports.frame.t, 1.0);
+        QCOMPARE(reports.frame.count, 2);
+        QCOMPARE(reports.frame.touches[1].id, 19);
+        QVERIFY(reports.begin(0, 120, 2.0));
+        QCOMPARE(reports.frame.count, 0);
+        reports.begin(3, 140, 3.0);
+        reports.slot();
+        reports.touch(Touch{1});
+        QVERIFY(reports.begin(1, 65535, 4.0)); // A new scan supersedes an incomplete one.
+        QCOMPARE(reports.frame.count, 0);
+        QVERIFY(reports.begin(0, 0, 4.1)); // Counter rollover after a lost continuation.
+        QCOMPARE(reports.remaining, 0u);
+        QCOMPARE(reports.frame.count, 0);
+    }
+
     void settingsRoundTripAndDefaults() {
         QTemporaryDir dir;
         const QString path = dir.filePath(QStringLiteral("settings.json"));
@@ -376,6 +402,9 @@ private slots:
     }
 
     void samplerUrlAutoRedownloadsWhenCacheMissing() {
+#ifdef Q_OS_WIN
+        QSKIP("This yt-dlp fixture executes a POSIX shell script.");
+#endif
         QTemporaryDir dir;
         const QString cache = dir.filePath(QStringLiteral("cache"));
         qputenv("TENFOLD_SAMPLER_CACHE", cache.toUtf8());

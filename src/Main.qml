@@ -703,7 +703,7 @@ ApplicationWindow {
                                 visible: false
                                 Layout.fillWidth: true
                                 spacing: win.readoutsCompact ? 4 : 6
-                                StatusLamp { label: qsTr("Trackpad grabbed"); on: win.playing; color: win.green }
+                                StatusLamp { label: Qt.platform.os === "windows" ? qsTr("Trackpad input") : qsTr("Trackpad grabbed"); on: win.playing; color: win.green }
                                 StatusLamp { label: qsTr("Audio running"); on: backend.audioOk; color: win.green }
                                 StatusLamp { label: qsTr("Metronome"); on: backend.metronome; color: win.amber }
                                 StatusLamp { label: qsTr("Recording"); on: backend.recording; color: win.red }
@@ -837,6 +837,7 @@ ApplicationWindow {
                                     note: win.playing ? ""
                                         : failed ? backend.error
                                         : waiting ? qsTr("Click to call it off.")
+                                        : Qt.platform.os === "windows" ? qsTr("Windows pointer and gestures stay active. Esc stops playing.")
                                         : modest ? qsTr("Your fingers become the pads. Esc gives it back.")
                                         : qsTr("The pointer stops and every finger plays. Esc gives it back.")
                                           + (backend.padNeedsPassword ? " " + qsTr("Needs your password, once each time tenfold starts.") : "")

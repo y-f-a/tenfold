@@ -1588,6 +1588,9 @@ private slots:
     }
 
     void aLinkUsesTheToolsOwnPathAndNotTheCallersFolder() {
+#ifdef Q_OS_WIN
+        QSKIP("This yt-dlp fixture executes a POSIX shell script.");
+#endif
         // A broken python3 shim ahead of the tool's folder on PATH (like mise
         // refusing an untrusted config) must not hijack a yt-dlp that has its
         // own Python beside it, and yt-dlp must run from the temp folder rather

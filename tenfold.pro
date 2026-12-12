@@ -195,6 +195,15 @@ linux {
     ICON = src/macos/tenfold.icns
     QMAKE_MACOSX_DEPLOYMENT_TARGET = 12.0
     portable: QMAKE_APPLE_DEVICE_ARCHS = x86_64 arm64
+} else:win32-g++ {
+    RC_FILE = src/windows/tenfold.rc
+    RC_INCLUDEPATH += $$PWD/src/windows
+    DEFINES += _WIN32_WINNT=0x0A00 NOMINMAX
+    INCLUDEPATH += src/windows
+    SOURCES += src/windows/audio.cpp src/windows/platform.cpp src/windows/pad.cpp src/windows/winmidi.cpp
+    LIBS += -lole32 -luuid -lavrt -lhid -lws2_32 -lwinmm
+    # The offline instruments and test fixtures need a larger main-thread stack.
+    QMAKE_LFLAGS += -Wl,--stack,16777216
 } else {
-    error("tenfold runs on Linux and macOS so far. A port implements src/platform.h in a folder of its own (see the README).")
+    error("Use a supported Linux, macOS or Windows MinGW kit. A port implements src/platform.h in a folder of its own (see the README).")
 }

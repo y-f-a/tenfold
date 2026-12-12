@@ -47,3 +47,11 @@ linux {
     HEADERS += ../src/linux/touchpads.h ../src/linux/touchsource.h
     SOURCES += ../src/linux/touchpads.cpp ../src/linux/touchsource.cpp
 }
+
+win32-g++ {
+    RC_FILE = ../src/windows/tenfold.rc
+    RC_INCLUDEPATH += $$PWD/../src/windows
+    DEFINES += _WIN32_WINNT=0x0A00 NOMINMAX
+    LIBS += -lws2_32
+    QMAKE_LFLAGS += -Wl,--stack,16777216
+}

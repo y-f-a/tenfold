@@ -154,7 +154,10 @@ public:
     const StudioView &view() const { return m_view; }
     void paint(QPainter &p, const QRectF &pad, double time);
 
-    void setAspect(float a) override { m_aspect = a; }
+    void setAspect(float a) override {
+        std::lock_guard lock(m_lock);
+        m_aspect = a;
+    }
     // The notice the last page or key left, with a counter that changes.
     QString notice(uint32_t *seq) const;
 

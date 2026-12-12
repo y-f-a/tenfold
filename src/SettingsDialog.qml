@@ -397,7 +397,8 @@ Rectangle {
             spacing: 10
             Text {
                 Layout.fillWidth: true
-                text: qsTr("Saved automatically to ~/.config/tenfold/settings.json")
+                text: Qt.platform.os === "windows" ? qsTr("Settings saved automatically")
+                                                   : qsTr("Saved automatically to ~/.config/tenfold/settings.json")
                 color: dialog.amber
                 opacity: 0.8
                 font.family: dialog.mono
