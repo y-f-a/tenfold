@@ -4,7 +4,7 @@
 // multicast (224.76.78.75:20808, Ableton Link v1 discovery & timeline protocol
 // with unicast ping/pong clock-offset estimation).
 //
-// Zero external dependencies (standard POSIX sockets, Linux & macOS).
+// Zero external dependencies (system UDP sockets).
 // Can be instantiated with custom port/loopback settings for unit tests.
 
 #include <atomic>
@@ -116,8 +116,15 @@ private:
     std::atomic<bool> m_running{false};
     std::thread m_thread;
 
-    int m_mcastFd = -1;
-    int m_measFd = -1;
+#ifdef _WIN32
+    using Socket = uintptr_t;
+    bool m_winsockStarted = false;
+#else
+    using Socket = int;
+#endif
+    static constexpr Socket invalidSocket = Socket(-1);
+    Socket m_mcastFd = invalidSocket;
+    Socket m_measFd = invalidSocket;
     uint16_t m_localMeasPort = 0;
     uint32_t m_localIp = 0;
 

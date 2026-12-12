@@ -1,11 +1,16 @@
 #include "link.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -68,10 +73,26 @@ std::string idKey(const uint8_t id[8]) { return std::string(reinterpret_cast<con
 
 int compareSessionId(const uint8_t a[8], const uint8_t b[8]) { return std::memcmp(a, b, 8); }
 
+#ifdef _WIN32
+void closeSocket(SOCKET fd) { closesocket(fd); }
+bool nonblocking(SOCKET fd) {
+    u_long on = 1;
+    return ioctlsocket(fd, FIONBIO, &on) == 0;
+}
+#else
+void closeSocket(int fd) { close(fd); }
+bool nonblocking(int fd) { return fcntl(fd, F_SETFL, O_NONBLOCK) == 0; }
+#endif
+
+template <typename Value>
+int setOption(auto fd, int level, int key, const Value &value) {
+    return setsockopt(fd, level, key, reinterpret_cast<const char *>(&value), sizeof(value));
+}
+
 uint32_t detectLocalIpv4() {
-    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0)
-        return htonl(INADDR_LOOPBACK);
+    auto fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd == decltype(fd)(-1))
+        return INADDR_LOOPBACK;
     sockaddr_in remote{};
     remote.sin_family = AF_INET;
     remote.sin_port = htons(20808);
@@ -83,7 +104,7 @@ uint32_t detectLocalIpv4() {
         if (getsockname(fd, reinterpret_cast<sockaddr *>(&local), &len) == 0 && local.sin_addr.s_addr != 0)
             ip = ntohl(local.sin_addr.s_addr);
     }
-    close(fd);
+    closeSocket(fd);
     return ip;
 }
 
@@ -169,7 +190,7 @@ void LinkEngine::setTempo(double bpm) {
         m_timeline.bpm = bpm;
         send = m_enabled.load(std::memory_order_relaxed);
     }
-    if (send && m_mcastFd >= 0)
+    if (send && m_mcastFd != invalidSocket)
         sendDiscovery(kMsgAlive);
 }
 
@@ -185,7 +206,7 @@ void LinkEngine::setPlaying(bool playing) {
         m_startStop.timeUs = now;
         send = m_enabled.load(std::memory_order_relaxed) && m_startStopSync.load(std::memory_order_relaxed);
     }
-    if (send && m_mcastFd >= 0)
+    if (send && m_mcastFd != invalidSocket)
         sendDiscovery(kMsgAlive);
 }
 
@@ -293,12 +314,24 @@ bool LinkEngine::decodePacket(const uint8_t *data, size_t len, Packet &out) {
 }
 
 void LinkEngine::startSockets() {
+#ifdef _WIN32
+    WSADATA data{};
+    m_winsockStarted = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    if (!m_winsockStarted) {
+        std::lock_guard lock(m_lock);
+        m_error = "Cannot initialize Winsock for Link.";
+        return;
+    }
+#endif
     m_localIp = detectLocalIpv4();
 
     // Unicast measurement socket on ephemeral port.
     m_measFd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (m_measFd >= 0) {
-        fcntl(m_measFd, F_SETFL, O_NONBLOCK);
+    if (m_measFd != invalidSocket && !nonblocking(m_measFd)) {
+        closeSocket(m_measFd);
+        m_measFd = invalidSocket;
+    }
+    if (m_measFd != invalidSocket) {
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -312,21 +345,30 @@ void LinkEngine::startSockets() {
 
     // Multicast discovery socket.
     m_mcastFd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (m_mcastFd < 0) {
+    if (m_mcastFd == invalidSocket) {
         std::lock_guard lock(m_lock);
         m_error = "Cannot open Link UDP socket.";
         return;
     }
-    fcntl(m_mcastFd, F_SETFL, O_NONBLOCK);
+    if (!nonblocking(m_mcastFd)) {
+        closeSocket(m_mcastFd);
+        m_mcastFd = invalidSocket;
+        std::lock_guard lock(m_lock);
+        m_error = "Cannot configure Link UDP socket.";
+        return;
+    }
     int yes = 1;
-    setsockopt(m_mcastFd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    setOption(m_mcastFd, SOL_SOCKET, SO_REUSEADDR, yes);
 #ifdef SO_REUSEPORT
-    setsockopt(m_mcastFd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes));
+    setOption(m_mcastFd, SOL_SOCKET, SO_REUSEPORT, yes);
 #endif
-    uint8_t loop = 1;
-    setsockopt(m_mcastFd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
-    uint8_t ttl = 2;
-    setsockopt(m_mcastFd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+#ifdef _WIN32
+    DWORD loop = 1, ttl = 2;
+#else
+    uint8_t loop = 1, ttl = 2;
+#endif
+    setOption(m_mcastFd, IPPROTO_IP, IP_MULTICAST_LOOP, loop);
+    setOption(m_mcastFd, IPPROTO_IP, IP_MULTICAST_TTL, ttl);
 
     sockaddr_in bindAddr{};
     bindAddr.sin_family = AF_INET;
@@ -335,39 +377,45 @@ void LinkEngine::startSockets() {
     if (bind(m_mcastFd, reinterpret_cast<sockaddr *>(&bindAddr), sizeof(bindAddr)) != 0) {
         std::lock_guard lock(m_lock);
         m_error = "Cannot bind Link port.";
-        close(m_mcastFd);
-        m_mcastFd = -1;
+        closeSocket(m_mcastFd);
+        m_mcastFd = invalidSocket;
         return;
     }
 
     ip_mreq mreq{};
     inet_pton(AF_INET, kMulticastAddr, &mreq.imr_multiaddr);
     mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-    if (setsockopt(m_mcastFd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
+    if (setOption(m_mcastFd, IPPROTO_IP, IP_ADD_MEMBERSHIP, mreq) != 0) {
         // Fallback to loopback interface if no LAN route exists.
         mreq.imr_interface.s_addr = htonl(INADDR_LOOPBACK);
-        setsockopt(m_mcastFd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+        setOption(m_mcastFd, IPPROTO_IP, IP_ADD_MEMBERSHIP, mreq);
         in_addr lo{};
         lo.s_addr = htonl(INADDR_LOOPBACK);
-        setsockopt(m_mcastFd, IPPROTO_IP, IP_MULTICAST_IF, &lo, sizeof(lo));
+        setOption(m_mcastFd, IPPROTO_IP, IP_MULTICAST_IF, lo);
     }
 }
 
 void LinkEngine::stopSockets() {
-    if (m_mcastFd >= 0) {
+    if (m_mcastFd != invalidSocket) {
         sendDiscovery(kMsgByeBye);
-        close(m_mcastFd);
-        m_mcastFd = -1;
+        closeSocket(m_mcastFd);
+        m_mcastFd = invalidSocket;
     }
-    if (m_measFd >= 0) {
-        close(m_measFd);
-        m_measFd = -1;
+    if (m_measFd != invalidSocket) {
+        closeSocket(m_measFd);
+        m_measFd = invalidSocket;
     }
     m_localMeasPort = 0;
+#ifdef _WIN32
+    if (m_winsockStarted) {
+        WSACleanup();
+        m_winsockStarted = false;
+    }
+#endif
 }
 
 void LinkEngine::sendDiscovery(uint8_t msgType, uint32_t destIp, uint16_t destPort) {
-    if (m_mcastFd < 0)
+    if (m_mcastFd == invalidSocket)
         return;
     Packet pkt;
     pkt.msgType = msgType;
@@ -394,11 +442,11 @@ void LinkEngine::sendDiscovery(uint8_t msgType, uint32_t destIp, uint16_t destPo
         inet_pton(AF_INET, kMulticastAddr, &dst.sin_addr);
         dst.sin_port = htons(m_port);
     }
-    sendto(m_mcastFd, bytes.data(), bytes.size(), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+    sendto(m_mcastFd, reinterpret_cast<const char *>(bytes.data()), int(bytes.size()), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
 }
 
 void LinkEngine::sendPing(Peer &peer, int64_t now) {
-    if (m_measFd < 0 || peer.measPort == 0)
+    if (m_measFd == invalidSocket || peer.measPort == 0)
         return;
     std::vector<uint8_t> buf;
     buf.reserve(32);
@@ -410,7 +458,7 @@ void LinkEngine::sendPing(Peer &peer, int64_t now) {
     dst.sin_family = AF_INET;
     dst.sin_addr.s_addr = htonl(peer.measIp ? peer.measIp : INADDR_LOOPBACK);
     dst.sin_port = htons(peer.measPort);
-    sendto(m_measFd, buf.data(), buf.size(), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+    sendto(m_measFd, reinterpret_cast<const char *>(buf.data()), int(buf.size()), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
     peer.lastPingUs = now;
 }
 
@@ -511,7 +559,7 @@ void LinkEngine::handleMeasurement(const uint8_t *buf, size_t len, uint32_t srcI
         dst.sin_family = AF_INET;
         dst.sin_addr.s_addr = htonl(srcIp);
         dst.sin_port = htons(srcPort);
-        sendto(m_measFd, pong.data(), pong.size(), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+        sendto(m_measFd, reinterpret_cast<const char *>(pong.data()), int(pong.size()), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
     } else if (kind == kMeasPong && len >= 33) {
         const std::string key = idKey(buf + 9);
         const int64_t t0 = getI64(buf + 17);
@@ -556,15 +604,20 @@ void LinkEngine::run() {
         }
         pollfd fds[2];
         int nfds = 0;
-        if (m_mcastFd >= 0)
+        if (m_mcastFd != invalidSocket)
             fds[nfds++] = {m_mcastFd, POLLIN, 0};
-        if (m_measFd >= 0)
+        if (m_measFd != invalidSocket)
             fds[nfds++] = {m_measFd, POLLIN, 0};
         if (nfds == 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
-        if (poll(fds, nfds, 50) <= 0)
+#ifdef _WIN32
+        const int ready = WSAPoll(fds, nfds, 50);
+#else
+        const int ready = poll(fds, nfds, 50);
+#endif
+        if (ready <= 0)
             continue;
         const int64_t recvNow = nowUs();
         for (int i = 0; i < nfds; ++i) {
@@ -573,8 +626,8 @@ void LinkEngine::run() {
             for (;;) {
                 sockaddr_in src{};
                 socklen_t slen = sizeof(src);
-                const ssize_t n =
-                    recvfrom(fds[i].fd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&src), &slen);
+                const auto n =
+                    recvfrom(fds[i].fd, reinterpret_cast<char *>(buf), sizeof(buf), 0, reinterpret_cast<sockaddr *>(&src), &slen);
                 if (n <= 0)
                     break;
                 const uint32_t ip = ntohl(src.sin_addr.s_addr);
