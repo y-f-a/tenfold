@@ -22,12 +22,38 @@ using namespace tf;
 
 class ConnectivityTests : public QObject {
     Q_OBJECT
-    Q_CLASSINFO("dev", "settingsRoundTripAndDefaults contactsCalibrationPersists hybridTouchpadReport linkPacketCodecRoundTrip "
+    Q_CLASSINFO("dev", "settingsRoundTripAndDefaults contactsCalibrationPersists hybridTouchpadReport touchpadTapClick "
+                       "linkPacketCodecRoundTrip "
                        "linkTwoPeersSyncTempoOnLoopback studioLinkSyncAlignsPhase midiRouterMpeExpressionAndClock "
                        "sessionMidiInputPlaysDrumsAndLead collectAndSaveBundlesLocalSample "
                        "samplerUrlAutoRedownloadsWhenCacheMissing")
 
 private slots:
+    void touchpadTapClick() {
+        TouchpadClicks clicks;
+        Frame f;
+        f.t = 1.0;
+        clicks.observe(f);
+        QVERIFY(!clicks.suppressPress(1.01, false)); // Idle reports aren't taps.
+        f.count = 1;
+        clicks.observe(f);
+        QVERIFY(clicks.suppressPress(1.01, false));
+        QVERIFY(!clicks.suppressPress(1.01, true)); // Identified external mouse.
+        f.t = 1.12;
+        f.count = 0;
+        clicks.observe(f);
+        QVERIFY(clicks.suppressPress(1.20, false)); // Tap click after lift.
+        f.t = 1.25;
+        clicks.observe(f);
+        QVERIFY(!clicks.suppressPress(1.30, false));
+        f.t = 2.0;
+        f.button = true;
+        clicks.observe(f);
+        QVERIFY(clicks.suppressPress(2.01, false));
+        clicks.reset(); // Esc and re-grab.
+        QVERIFY(!clicks.suppressPress(2.02, false));
+    }
+
     void hybridTouchpadReport() {
         ContactReports reports;
         QVERIFY(reports.begin(3, 100, 1.0));

@@ -1,8 +1,31 @@
 #pragma once
 
 #include "touch.h"
+#include <atomic>
 
 namespace tf {
+
+// On systems without touchpad message tagging, a tap can generate a
+// normal mouse press just after the last finger lifts. Never delay the
+// musical frame or suppress a release from an existing mouse drag.
+class TouchpadClicks {
+public:
+    void observe(const Frame &frame) {
+        const bool down = frame.count || frame.button;
+        if (down || held) until = frame.t + 0.150;
+        held = down;
+    }
+    bool suppressPress(double now, bool identifiedMouse) const {
+        return !identifiedMouse && now < until.load();
+    }
+    void reset() {
+        held = false;
+        until = 0;
+    }
+private:
+    bool held = false; // Raw input thread only, reset after joining.
+    std::atomic<double> until{0};
+};
 
 // A Precision Touchpad frame can span several HID reports. The first report
 // gives the number of slots, including lifts. Continuations carry zero.

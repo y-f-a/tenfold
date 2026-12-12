@@ -21,6 +21,15 @@ constexpr USAGE digitizer = 0x0d, touchpad = 0x05, finger = 0x22;
 constexpr USAGE tip = 0x42, confidence = 0x47, contactId = 0x51, contactCount = 0x54, scanTime = 0x56;
 constexpr USAGE desktop = 1, axisX = 0x30, axisY = 0x31;
 
+// GetCurrentInputMessageSource reports touchpad taps as IMDT_MOUSE unless
+// the GUI thread opts in. Older Windows builds lack the named export.
+bool tagTouchpadMessages(bool enable) {
+    using Register = BOOL (WINAPI *)(BOOL);
+    static const auto set = reinterpret_cast<Register>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "RegisterTouchpadCapableThread"));
+    return set && set(enable);
+}
+
 struct Axis {
     LONG low = 0, high = 0;
     double physical = 0;
@@ -115,7 +124,10 @@ public:
         }
         worker = std::thread([this] { read(); });
         WaitForSingleObject(started.handle, INFINITE);
-        if (state == Grabbed) sink->setAspect(shape);
+        if (state == Grabbed) {
+            tagged = tagTouchpadMessages(true);
+            sink->setAspect(shape);
+        }
     }
     void stop() override {
         if (worker.joinable()) {
@@ -123,6 +135,9 @@ public:
             worker.join();
         }
         window = nullptr;
+        if (tagged) tagTouchpadMessages(false);
+        tagged = false;
+        clicks.reset();
         state = Idle;
     }
     Contacts::Calibration calibration() const override {
@@ -135,15 +150,20 @@ public:
         else contacts.resetCalibration();
     }
 private:
-    // A tap can also arrive as a mouse click. Ignore the promoted click
-    // and scroll inside tenfold when Windows can identify their source.
-    // An external mouse can still operate the controls.
+    // Suppress the second path to the instrument and to the panel buttons.
     bool nativeEventFilter(const QByteArray &type, void *message, qintptr *result) override {
         if (state != Grabbed || type != "windows_generic_MSG") return false;
         const UINT id = static_cast<MSG *>(message)->message;
         if (id < WM_LBUTTONDOWN || id > WM_MOUSEHWHEEL) return false;
         INPUT_MESSAGE_SOURCE source{};
-        if (!GetCurrentInputMessageSource(&source) || source.deviceType != IMDT_TOUCHPAD) return false;
+        const bool known = GetCurrentInputMessageSource(&source);
+        if (!known || source.deviceType != IMDT_TOUCHPAD) {
+            if (id != WM_LBUTTONDOWN && id != WM_LBUTTONDBLCLK &&
+                id != WM_RBUTTONDOWN && id != WM_RBUTTONDBLCLK) return false;
+            if (known && (source.deviceType == IMDT_PEN || source.deviceType == IMDT_TOUCH)) return false;
+            if (!clicks.suppressPress(monotonicSeconds(), tagged && known && source.deviceType == IMDT_MOUSE))
+                return false;
+        }
         if (result) *result = 0;
         return true;
     }
@@ -285,7 +305,10 @@ private:
         if (HidP_GetUsages(HidP_Input, 9, 0, buttons, &n, data, report, length) == HIDP_STATUS_SUCCESS)
             reports.frame.button = std::find(buttons, buttons + n, USAGE(1)) != buttons + n;
         lock.unlock();
-        if (!reports.remaining) sink->frame(reports.frame);
+        if (!reports.remaining) {
+            clicks.observe(reports.frame);
+            sink->frame(reports.frame);
+        }
     }
 
     FrameSink *sink;
@@ -303,6 +326,8 @@ private:
     mutable std::mutex mutex;
     Contacts contacts;
     ContactReports reports;
+    TouchpadClicks clicks;
+    bool tagged = false;
 };
 }
 std::unique_ptr<Pad> platform::openPad(FrameSink *sink) { return std::make_unique<RawPad>(sink); }

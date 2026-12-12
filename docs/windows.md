@@ -115,8 +115,15 @@ device names, driver versions and observations for each check.
    the maximum simultaneous contact count the driver actually supplies.
    The port reads raw Precision Touchpad HID reports on a worker thread.
    A mouse-only driver cannot supply those contacts. The desktop pointer
-   and system gestures can still operate. Tagged touchpad clicks and
-   scrolling are filtered inside the window. Missing pressure uses the
+   and system gestures can still operate. With the pointer over a conga,
+   tap the crash cymbal on the touchpad. Only the cymbal should sound.
+   Repeat with the pointer over Record and check that recording stays off.
+   Press Esc and check that a mouse click plays the conga again.
+   Tenfold filters tagged touchpad clicks and scrolling inside the window.
+   When Windows cannot distinguish a tap from a mouse press, Tenfold
+   ignores left and right presses for 150 ms after each contact report
+   and lift. This can also suppress a simultaneous external mouse click.
+   Missing pressure uses the
    existing contact-size estimate. Contact angle is unavailable. Test
    the existing mouse and keyboard controls separately.
 4. **Files and recording.** Drop a WAV onto the Sampler, chop and loop
