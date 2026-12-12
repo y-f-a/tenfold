@@ -1,3 +1,4 @@
+#include "windows/pointer.h"
 #include "windows/reports.h"
 #include <QFile>
 #include <QTemporaryDir>
@@ -22,36 +23,40 @@ using namespace tf;
 
 class ConnectivityTests : public QObject {
     Q_OBJECT
-    Q_CLASSINFO("dev", "settingsRoundTripAndDefaults contactsCalibrationPersists hybridTouchpadReport touchpadTapClick "
+    Q_CLASSINFO("dev", "settingsRoundTripAndDefaults contactsCalibrationPersists hybridTouchpadReport touchpadPointer "
                        "linkPacketCodecRoundTrip "
                        "linkTwoPeersSyncTempoOnLoopback studioLinkSyncAlignsPhase midiRouterMpeExpressionAndClock "
                        "sessionMidiInputPlaysDrumsAndLead collectAndSaveBundlesLocalSample "
                        "samplerUrlAutoRedownloadsWhenCacheMissing")
 
 private slots:
-    void touchpadTapClick() {
-        TouchpadClicks clicks;
-        Frame f;
-        f.t = 1.0;
-        clicks.observe(f);
-        QVERIFY(!clicks.suppressPress(1.01, false)); // Idle reports aren't taps.
-        f.count = 1;
-        clicks.observe(f);
-        QVERIFY(clicks.suppressPress(1.01, false));
-        QVERIFY(!clicks.suppressPress(1.01, true)); // Identified external mouse.
-        f.t = 1.12;
-        f.count = 0;
-        clicks.observe(f);
-        QVERIFY(clicks.suppressPress(1.20, false)); // Tap click after lift.
-        f.t = 1.25;
-        clicks.observe(f);
-        QVERIFY(!clicks.suppressPress(1.30, false));
-        f.t = 2.0;
-        f.button = true;
-        clicks.observe(f);
-        QVERIFY(clicks.suppressPress(2.01, false));
-        clicks.reset(); // Esc and re-grab.
-        QVERIFY(!clicks.suppressPress(2.02, false));
+    void touchpadPointer() {
+        struct Cursor {
+            bool available = false;
+            int count = 1, pins = 0;
+            bool pin() { if (!available) return false; ++pins; return true; }
+            void unpin() { --pins; }
+            int show(bool visible) { return visible ? ++count : --count; }
+        } cursor;
+        {
+            PlayingPointer pointer(cursor);
+            QVERIFY(!pointer.take());
+            QCOMPARE(cursor.count, 1);
+            cursor.available = true;
+            QVERIFY(pointer.take());
+            QVERIFY(pointer.take()); // Repeated activation.
+            QCOMPARE(cursor.pins, 1);
+            QCOMPARE(cursor.count, -1);
+            pointer.release(); // Focus loss, then Esc.
+            pointer.release();
+            QCOMPARE(cursor.count, 1);
+            QCOMPARE(cursor.pins, 0);
+            cursor.count = -1; // Already hidden before take.
+            QVERIFY(pointer.take());
+            QCOMPARE(cursor.count, -2);
+        } // Closing while still playing.
+        QCOMPARE(cursor.pins, 0);
+        QCOMPARE(cursor.count, -1);
     }
 
     void hybridTouchpadReport() {

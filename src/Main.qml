@@ -137,7 +137,11 @@ ApplicationWindow {
     // taken), and with nothing of that to escape it pauses and plays, as
     // Ctrl+P (Session::escape).
     function back() {
-        if (win.askStartOver)
+        // Windows hides the shared pointer. Give it back on the first Esc,
+        // including when a panel is open and needs the mouse.
+        if (Qt.platform.os === "windows" && win.playing)
+            backend.giveBack()
+        else if (win.askStartOver)
             win.askStartOver = false
         else if (win.settingsVisible)
             win.settingsVisible = false
@@ -837,7 +841,7 @@ ApplicationWindow {
                                     note: win.playing ? ""
                                         : failed ? backend.error
                                         : waiting ? qsTr("Click to call it off.")
-                                        : Qt.platform.os === "windows" ? qsTr("Windows pointer and gestures stay active. Esc stops playing.")
+                                        : Qt.platform.os === "windows" ? qsTr("The pointer disappears. Press Esc to get it back.")
                                         : modest ? qsTr("Your fingers become the pads. Esc gives it back.")
                                         : qsTr("The pointer stops and every finger plays. Esc gives it back.")
                                           + (backend.padNeedsPassword ? " " + qsTr("Needs your password, once each time tenfold starts.") : "")
@@ -1408,6 +1412,7 @@ ApplicationWindow {
 
     Dialog {
         id: quitDialog
+        onAboutToShow: if (Qt.platform.os === "windows" && win.playing) backend.giveBack()
         anchors.centerIn: parent
         modal: true
         title: qsTr("Stop recording and quit?")

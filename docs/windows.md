@@ -114,18 +114,22 @@ device names, driver versions and observations for each check.
    at a time, physical clicks, Esc, focus loss and reconnection. Check
    the maximum simultaneous contact count the driver actually supplies.
    The port reads raw Precision Touchpad HID reports on a worker thread.
-   A mouse-only driver cannot supply those contacts. The desktop pointer
-   and system gestures can still operate. With the pointer over a conga,
-   tap the crash cymbal on the touchpad. Only the cymbal should sound.
-   Repeat with the pointer over Record and check that recording stays off.
-   Press Esc and check that a mouse click plays the conga again.
-   Tenfold filters tagged touchpad clicks and scrolling inside the window.
-   When Windows cannot distinguish a tap from a mouse press, Tenfold
-   ignores left and right presses for 150 ms after each contact report
-   and lift. This can also suppress a simultaneous external mouse click.
-   Missing pressure uses the
-   existing contact-size estimate. Contact angle is unavailable. Test
-   the existing mouse and keyboard controls separately.
+   A mouse-only driver cannot supply those contacts. Missing pressure uses
+   the existing contact-size estimate. Contact angle is unavailable.
+   Windows system gestures can still fire.
+
+   Select **Play with the trackpad**. Check that the pointer disappears
+   and stays put through fast drumming and glides. The shared pointer
+   also stops for a mouse or TrackPoint. Check that clicks and scrolling
+   cannot operate the controls and that tapping the crash cymbal plays
+   only that sound. Press Esc once. The pointer should return immediately
+   and a mouse click should play a drum again. Repeat several times.
+
+   While playing, try Alt+Tab, a native file picker (Ctrl+O), the second
+   visual window, disconnecting the pad and closing the app. The pointer
+   must be usable in other apps and file pickers, on device loss and
+   after exit. Returning focus to Tenfold resumes trackpad play if it
+   was active. Check for stuck notes and try a second monitor.
 4. **Files and recording.** Drop a WAV onto the Sampler, chop and loop
    it, then Collect & Save to a path with spaces and non-ASCII characters.
    Reopen after moving the source WAV. Try stem separation and restoration.

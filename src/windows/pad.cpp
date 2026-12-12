@@ -3,8 +3,11 @@
 #include "platform.h"
 #include "event.h"
 #include "reports.h"
+#include "pointer.h"
 #include <QAbstractNativeEventFilter>
-#include <QCoreApplication>
+#include <QGuiApplication>
+#include <QTimer>
+#include <QWindow>
 #include <windows.h>
 extern "C" {
 #include <hidsdi.h>
@@ -21,14 +24,35 @@ constexpr USAGE digitizer = 0x0d, touchpad = 0x05, finger = 0x22;
 constexpr USAGE tip = 0x42, confidence = 0x47, contactId = 0x51, contactCount = 0x54, scanTime = 0x56;
 constexpr USAGE desktop = 1, axisX = 0x30, axisY = 0x31;
 
-// GetCurrentInputMessageSource reports touchpad taps as IMDT_MOUSE unless
-// the GUI thread opts in. Older Windows builds lack the named export.
-bool tagTouchpadMessages(bool enable) {
-    using Register = BOOL (WINAPI *)(BOOL);
-    static const auto set = reinterpret_cast<Register>(
-        GetProcAddress(GetModuleHandleW(L"user32.dll"), "RegisterTouchpadCapableThread"));
-    return set && set(enable);
-}
+// Keep the cursor inside the foreground client area, even when returning
+// from another application with the pointer on a different monitor.
+struct WindowsCursor {
+    HWND owner = nullptr;
+    RECT pixel{};
+
+    bool pin() {
+        HWND hwnd = GetForegroundWindow();
+        POINT at{}, origin{};
+        RECT area{};
+        if (!hwnd || hwnd != GetFocus() || !GetCursorPos(&at) ||
+            !GetClientRect(hwnd, &area) || IsRectEmpty(&area) || !ClientToScreen(hwnd, &origin))
+            return false;
+        OffsetRect(&area, origin.x, origin.y);
+        if (!PtInRect(&area, at))
+            at = {(area.left + area.right) / 2, (area.top + area.bottom) / 2};
+        pixel = {at.x, at.y, at.x + 1, at.y + 1};
+        if (WindowFromPoint(at) != hwnd || !ClipCursor(&pixel)) return false;
+        owner = hwnd;
+        return true;
+    }
+    void unpin() {
+        // Another foreground app may already have installed its own clip.
+        RECT current{};
+        if (!GetClipCursor(&current) || EqualRect(&current, &pixel)) ClipCursor(nullptr);
+        owner = nullptr;
+    }
+    int show(bool visible) { return ShowCursor(visible); }
+};
 
 struct Axis {
     LONG low = 0, high = 0;
@@ -69,6 +93,9 @@ class RawPad final : public Pad, private QAbstractNativeEventFilter {
 public:
     explicit RawPad(FrameSink *sink) : sink(sink) {
         rescan();
+        // Also cover device loss and native file dialogs, which can take
+        // focus while Qt still considers the application active.
+        QObject::connect(&watch, &QTimer::timeout, &watch, [this] { syncPointer(); });
         QCoreApplication::instance()->installNativeEventFilter(this);
     }
     ~RawPad() override {
@@ -81,6 +108,7 @@ public:
     float aspect() const override { return shape; }
     Status status() const override { return state; }
     std::string error() const override {
+        if (pointerFailed) return "Could not lock the pointer. Bring tenfold to the front and retry.";
         return state == Failed ? "Cannot read complete Precision Touchpad contact reports." : "";
     }
     std::vector<DeviceInfo> listDevices() const override {
@@ -91,17 +119,17 @@ public:
     }
     std::string deviceId() const override { return selected.id; }
     bool selectDevice(const std::string &id) override {
-        const bool playing = state == Grabbed;
+        const bool wasPlaying = state == Grabbed;
         stop();
         wanted = id;
         rescan();
-        if (playing) grab(true);
+        if (wasPlaying) grab(true);
         return found();
     }
     bool rescan() override {
         if (worker.joinable()) {
             if (state != Failed) return false;
-            worker.join();
+            stop();
         }
         Device previous = selected;
         selected = {};
@@ -125,19 +153,20 @@ public:
         worker = std::thread([this] { read(); });
         WaitForSingleObject(started.handle, INFINITE);
         if (state == Grabbed) {
-            tagged = tagTouchpadMessages(true);
             sink->setAspect(shape);
+            watch.start(50);
+            syncPointer();
         }
     }
     void stop() override {
+        watch.stop();
+        releasePointer();
+        pointerFailed = false;
         if (worker.joinable()) {
             if (HWND hwnd = window.load()) PostMessageW(hwnd, WM_CLOSE, 0, 0);
             worker.join();
         }
         window = nullptr;
-        if (tagged) tagTouchpadMessages(false);
-        tagged = false;
-        clicks.reset();
         state = Idle;
     }
     Contacts::Calibration calibration() const override {
@@ -150,20 +179,50 @@ public:
         else contacts.resetCalibration();
     }
 private:
-    // Suppress the second path to the instrument and to the panel buttons.
-    bool nativeEventFilter(const QByteArray &type, void *message, qintptr *result) override {
-        if (state != Grabbed || type != "windows_generic_MSG") return false;
-        const UINT id = static_cast<MSG *>(message)->message;
-        if (id < WM_LBUTTONDOWN || id > WM_MOUSEHWHEEL) return false;
-        INPUT_MESSAGE_SOURCE source{};
-        const bool known = GetCurrentInputMessageSource(&source);
-        if (!known || source.deviceType != IMDT_TOUCHPAD) {
-            if (id != WM_LBUTTONDOWN && id != WM_LBUTTONDBLCLK &&
-                id != WM_RBUTTONDOWN && id != WM_RBUTTONDBLCLK) return false;
-            if (known && (source.deviceType == IMDT_PEN || source.deviceType == IMDT_TOUCH)) return false;
-            if (!clicks.suppressPress(monotonicSeconds(), tagged && known && source.deviceType == IMDT_MOUSE))
-                return false;
+    void releasePointer() {
+        if (playing.exchange(nullptr)) {
+            if (HWND hwnd = window.load()) PostMessageW(hwnd, WM_APP, 0, 0);
         }
+        pointer.release();
+    }
+
+    void syncPointer() {
+        if (state != Grabbed) {
+            watch.stop();
+            releasePointer();
+            return;
+        }
+        QWindow *focus = QGuiApplication::focusWindow();
+        HWND hwnd = focus && focus->isVisible() ? reinterpret_cast<HWND>(focus->winId()) : nullptr;
+        if (cursor.owner != hwnd) releasePointer();
+        if (!hwnd || GetForegroundWindow() != hwnd || GetFocus() != hwnd ||
+            !IsWindowEnabled(hwnd) || IsIconic(hwnd)) {
+            releasePointer();
+            return;
+        }
+        if (!pointer.take()) {
+            stop();
+            pointerFailed = true;
+            state = Failed;
+            return;
+        }
+        playing = hwnd;
+    }
+
+    bool nativeEventFilter(const QByteArray &type, void *message, qintptr *result) override {
+        if (!pointer.active() || type != "windows_generic_MSG") return false;
+        const MSG &msg = *static_cast<MSG *>(message);
+        if (msg.hwnd != cursor.owner) return false;
+        if (msg.message == WM_KILLFOCUS || msg.message == WM_DESTROY ||
+            msg.message == WM_MOVE || msg.message == WM_SIZE ||
+            (msg.message == WM_ENABLE && !msg.wParam) ||
+            (msg.message == WM_ACTIVATEAPP && !msg.wParam)) {
+            releasePointer();
+            return false;
+        }
+        // All pointing devices share the hidden pointer. A tap must never
+        // click the control underneath it, even on a driver without tags.
+        if (msg.message < WM_MOUSEFIRST || msg.message > WM_MOUSELAST) return false;
         if (result) *result = 0;
         return true;
     }
@@ -174,6 +233,12 @@ private:
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
         }
         auto *self = reinterpret_cast<RawPad *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self && message == WM_APP) {
+            // Focus can pass to a file picker without stopping the worker.
+            // End any notes held before focus changed.
+            self->lift();
+            return 0;
+        }
         if (self && message == WM_INPUT) self->input(reinterpret_cast<HRAWINPUT>(l));
         if (self && message == WM_INPUT_DEVICE_CHANGE && w == GIDC_REMOVAL &&
             reinterpret_cast<HANDLE>(l) == self->selected.handle) {
@@ -252,16 +317,20 @@ private:
         device.dwFlags = RIDEV_REMOVE;
         device.hwndTarget = nullptr;
         RegisterRawInputDevices(&device, 1, sizeof(device));
-        Frame lift;
-        lift.t = monotonicSeconds();
-        sink->frame(lift);
+        lift();
         window = nullptr;
     }
 
+    void lift() {
+        reports = {};
+        Frame frame;
+        frame.t = monotonicSeconds();
+        sink->frame(frame);
+    }
+
     void input(HRAWINPUT raw) {
-        DWORD foreground = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-        if (foreground != GetCurrentProcessId()) return;
+        HWND owner = playing.load();
+        if (!owner || owner != GetForegroundWindow()) return;
         UINT size = 0;
         if (GetRawInputData(raw, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0) return;
         bytes.resize(size);
@@ -305,10 +374,7 @@ private:
         if (HidP_GetUsages(HidP_Input, 9, 0, buttons, &n, data, report, length) == HIDP_STATUS_SUCCESS)
             reports.frame.button = std::find(buttons, buttons + n, USAGE(1)) != buttons + n;
         lock.unlock();
-        if (!reports.remaining) {
-            clicks.observe(reports.frame);
-            sink->frame(reports.frame);
-        }
+        if (!reports.remaining) sink->frame(reports.frame);
     }
 
     FrameSink *sink;
@@ -326,8 +392,11 @@ private:
     mutable std::mutex mutex;
     Contacts contacts;
     ContactReports reports;
-    TouchpadClicks clicks;
-    bool tagged = false;
+    WindowsCursor cursor;
+    PlayingPointer<WindowsCursor> pointer{cursor};
+    QTimer watch;
+    std::atomic<HWND> playing{nullptr};
+    bool pointerFailed = false;
 };
 }
 std::unique_ptr<Pad> platform::openPad(FrameSink *sink) { return std::make_unique<RawPad>(sink); }

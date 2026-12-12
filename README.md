@@ -71,8 +71,9 @@ Intel Macs with macOS 12 or later.
 
 See [Building and testing on Windows](docs/windows.md) for the x64 build
 and portable ZIP. Playing with the pad needs a Windows Precision Touchpad
-that provides raw contacts. The pointer can move and Windows gestures can
-still fire while you play. Esc stops the pad input.
+that provides raw contacts. Playing hides and holds the pointer, including
+for a mouse or TrackPoint. Press Esc to get it back. Windows system
+gestures can still fire while you play.
 
 ## Playing
 

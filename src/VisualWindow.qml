@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Window
+import Tenfold
 
 // The picture in a window of its own, for a projector or a second screen:
 // Return on the Visual page opens and closes it, Shift+Return (or F11, or
@@ -57,7 +58,14 @@ Window {
     Shortcut { sequence: "F11"; context: Qt.WindowShortcut; onActivated: w.toggleFullScreen(null) }
     Shortcut {
         sequence: "Esc"; context: Qt.WindowShortcut
-        onActivated: w.visibility === Window.FullScreen ? w.showNormal() : w.back()
+        onActivated: {
+            if (Qt.platform.os === "windows" && backend.padState === Backend.Playing)
+                backend.giveBack()
+            else if (w.visibility === Window.FullScreen)
+                w.showNormal()
+            else
+                w.back()
+        }
     }
 
     MouseArea {
