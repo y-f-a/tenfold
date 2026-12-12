@@ -13,7 +13,6 @@
 #include <QJsonObject>
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -385,7 +384,7 @@ bool compact(const std::string &from, const std::string &to, const std::function
                 else if (mag == 0)
                     h = uint16_t(sign);
                 else // a subnormal half
-                    h = uint16_t(sign | uint32_t(std::ldexp(double(std::bit_cast<float>(mag)), 24)));
+                    h = uint16_t(sign | uint32_t(std::ldexp(std::abs(double(x)), 24)));
                 data.append(char(h & 255)).append(char(h >> 8));
             }
         } else {
