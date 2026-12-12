@@ -481,6 +481,10 @@ private slots:
             QVERIFY(f.open(QIODevice::ReadOnly));
             const QShader shader = QShader::fromSerialized(f.readAll());
             QVERIFY(shader.isValid());
+#ifdef Q_OS_WIN
+            QVERIFY2(!shader.shader(QShaderKey(QShader::HlslShader, QShaderVersion(50))).shader().isEmpty(),
+                     "Direct3D needs the HLSL shader from bin/shaders");
+#endif
             QVERIFY(!shader.shader(QShaderKey(QShader::GlslShader, QShaderVersion(120))).shader().isEmpty() ||
                     !shader.shader(QShaderKey(QShader::GlslShader, QShaderVersion(150))).shader().isEmpty());
             QStringList baked;
