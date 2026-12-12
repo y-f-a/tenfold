@@ -1,0 +1,59 @@
+name: Windows
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Qt MinGW kit
+        shell: pwsh
+        run: |
+          python -m pip install aqtinstall==3.3.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          aqt install-qt windows desktop 6.8.3 win64_mingw -O C:/Qt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          aqt install-tool windows desktop tools_mingw1310 qt.tools.win64_mingw1310 -O C:/Qt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          'C:\Qt\6.8.3\mingw_64\bin' >> $env:GITHUB_PATH
+          'C:\Qt\Tools\mingw1310_64\bin' >> $env:GITHUB_PATH
+      - name: Build, test and package
+        shell: pwsh
+        run: ./bin/build-windows.ps1 -Test -Package
+        env:
+          TENFOLD_SKIP_TIMING: 1
+      - name: Open the ZIP on a clean runtime path
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\Tenfold package"
+          Expand-Archive build/windows/tenfold-windows-x64.zip $dir
+          $python = (Get-Command python.exe).Source
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $env:QT_QUICK_BACKEND = 'software'
+          & "$dir/tenfold.exe" render docs/parts/arp/ten-sounds.tf "$dir/音楽.wav" --json | Out-Host
+          if ($LASTEXITCODE) { throw 'Packaged render failed' }
+          @'
+          import sys, wave
+          with wave.open(sys.argv[1]) as wav:
+              assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (2, 3, 48000)
+              data = wav.readframes(wav.getnframes())
+              assert len(data) == 6 * wav.getnframes()
+              # The high byte of each 24-bit sample excludes silence and dither.
+              for channel in (2, 5):
+                  assert any(0 < high < 255 for high in data[channel::6])
+          '@ | & $python - "$dir/音楽.wav"
+          if ($LASTEXITCODE) { throw 'Packaged WAV check failed' }
+          & "$dir/tenfold.exe" screenshot "$dir/window.png" docs/parts/lead/anthem.tf --page 4 --at 10 | Out-Host
+          if ($LASTEXITCODE -or (Get-Item "$dir/window.png").Length -lt 1024) { throw 'Packaged QML window failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tenfold-windows-x64
+          path: build/windows/tenfold-windows-x64.zip

@@ -67,9 +67,12 @@ Intel Macs with macOS 12 or later.
 - The Vocal page asks once for the microphone.
 - tenfold's Ctrl shortcuts are ⌘ on the Mac, and the buttons say so.
 
-Windows needs a port of its own (the trackpad and the audio are read in its
-own way), so it isn't there yet; see [How it's built](#how-its-built) for
-where a port goes.
+### Windows 11 (experimental)
+
+See [Building and testing on Windows](docs/windows.md) for the x64 build
+and portable ZIP. Playing with the pad needs a Windows Precision Touchpad
+that provides raw contacts. The pointer can move and Windows gestures can
+still fire while you play. Esc stops the pad input.
 
 ## Playing
 
@@ -464,11 +467,11 @@ trackpad read raw, the sound card, the file dialogs and the clock. The
 studio, the pages and the window only see that header. Linux implements it
 in `src/linux/` (evdev and a pkexec helper for the pad, PipeWire for sound,
 xdg-desktop-portal for dialogs), macOS in `src/macos/` (MultitouchSupport
-for the pad, CoreAudio, AppKit's panels), and a Windows port is a folder
-beside them plus a scope in `tenfold.pro`. `src/contacts.h` turns any
+for the pad, CoreAudio, AppKit's panels), and Windows in `src/windows/`
+(Raw Input, WASAPI, WinMM and shell dialogs). `src/contacts.h` turns any
 pad's raw contacts into the size and pressure the pages play, learned per
-player. The tests never touch the platform, so they run unchanged on a
-port.
+player. The engine tests run offline. The device paths also need a check
+on the target hardware.
 
 ```bash
 bin/build        # qmake6 + make into build/tenfold (TENFOLD_PORTABLE=1: for any CPU)
@@ -492,7 +495,8 @@ bin/test DrumsTests::kicksPlayedAlongArentLayeredTwice  # one test
 bin/test -h                                             # more
 ```
 
-Needs Qt 6.8 or newer (base, declarative, wayland), PipeWire and polkit.
+On Linux, building needs Qt 6.8 or newer (base, declarative, wayland),
+PipeWire and ALSA development files. The pad helper uses polkit.
 Noto Sans Mono is compiled in (`src/fonts`, under the OFL), and the stem
 and restore models' weights are installed beside the program
 (`extras/LICENSE-htdemucs`, `extras/LICENSE-apollo`).
