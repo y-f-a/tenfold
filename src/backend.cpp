@@ -20,6 +20,7 @@
 #include "console.h"
 #include "export.h"
 #include "offline.h"
+#include "rotationeditor.h"
 #include "visualizer.h"
 
 using namespace tf;
@@ -503,6 +504,23 @@ int Backend::voices() const {
 }
 
 bool Backend::sendKey(int key, int modifiers, bool down, bool repeat, const QString &text) {
+    const int shortcutModifiers = Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier;
+    if (m_rotationsOpen && key == Qt::Key_Space && !(modifiers & shortcutModifiers)) {
+        if (down && !repeat)
+            editRotation("capture", 0, 0);
+        return true;
+    }
+    if (m_rotationsOpen && key == Qt::Key_Z && (modifiers & Qt::ControlModifier)) {
+        const bool redo = modifiers & Qt::ShiftModifier;
+        if (!(redo ? m_rotations->redo : m_rotations->undo).empty()) {
+            if (down && !repeat)
+                editRotation(redo ? "redo" : "undo", 0, 0);
+            return true;
+        }
+        // Further undo belongs to the session (takes made before the editor).
+        if (down)
+            showRotations(false);
+    }
     KeyEvent k;
     k.key = key;
     k.modifiers = modifiers;
@@ -720,6 +738,8 @@ void Backend::tick() {
         }
     }
     m_session->refresh();
+    if (m_rotationsOpen)
+        trackRotations();
     if (!m_simulated)
         syncLink();
     // Mirror Visual page Q/C toggles back into persisted defaults.
@@ -1281,4 +1301,314 @@ void Backend::refreshDevices() {
         m_touch->rescan();
     emit settingsChanged();
     emit changed();
+}
+
+QVariantMap Backend::rotationState() const {
+    if (!m_rotationsOpen)
+        return {};
+    const auto &editor = *m_rotations;
+    auto state = editor.state();
+    state["overdub"] = m_rotationOverdub;
+    state["countdown"] = m_rotationCountdown;
+    state["taking"] = m_rotationTake >= 0;
+    state["ownTake"] = m_rotationTake >= 0 && m_rotationTake == m_rotations->armedSlot;
+    state["waiting"] = m_rotationTake >= 0 && m_session->view().parts[0].takeBeats == 0;
+    state["takeLength"] = m_rotations->takeLength;
+    state["period"] = m_rotations->expected.length;
+    state["preview"] = m_rotations->preview;
+    state["held"] = m_rotations->pattern.heldSub() && m_rotations->pad == drums::Sub;
+    const auto &lanes = m_rotations->pattern.lanes;
+    const bool solo = std::any_of(std::begin(lanes), std::end(lanes), [](const auto &l) { return l.solo; });
+    const auto &part = m_session->view().parts[0];
+    state["playing"] = part.playing >= 0 && part.playing == editor.slot;
+    const auto &recent = m_studio->recentDrums();
+    QVariantList recentHits;
+    QVariantList recentByLane[drums::PadCount];
+    if (part.recording < 0 && !part.overdub && recent.subscription == m_rotationSubscription &&
+        recent.revision >= editor.nextCaptureRevision) {
+        const double anchor = editor.expected.length > 0 ? recent.anchors[editor.slot] : 0;
+        for (size_t i = recent.count; i > 0; --i) {
+            const auto &hit = recent.hits[i - 1];
+            if (!editor.rememberable(hit))
+                continue;
+            const int pad = hit.c.i[0];
+            const double phase = lanes[pad].time(editor.remembered(hit, anchor)) / lanes[pad].length;
+            recentHits << QVariantMap{{"pad", pad}, {"phase", phase}};
+            recentByLane[pad] << QVariantMap{{"phase", phase}};
+        }
+    }
+    state["recentHits"] = recentHits;
+    QVariantList rings;
+    for (int i = 0; i < drums::PadCount; ++i) {
+        const auto &lane = lanes[i];
+        if (lane.hits.empty() && recentByLane[i].empty())
+            continue;
+        QVariantList hits;
+        for (const auto &hit : lane.hits)
+            hits << QVariantMap{{"phase", lane.time(hit) / lane.length}, {"ghost", hit.ghost}};
+        rings << QVariantMap{{"pad", i}, {"length", lane.length}, {"hits", hits},
+                             {"recentHits", recentByLane[i]}, {"silent", lane.mute || !lane.level || (solo && !lane.solo)}};
+    }
+    state["lanes"] = rings;
+    return state;
+}
+
+double Backend::rotationBeat() const {
+    if (!m_rotationsOpen)
+        return -1;
+    const auto &recent = m_studio->recentDrums();
+    const double anchor = m_rotations->expected.length > 0
+        ? (recent.subscription == m_rotationSubscription ? recent.anchors[m_rotations->slot] : m_rotations->expected.anchor)
+        : 0;
+    return std::max(0.0, m_session->view().beat - anchor);
+}
+
+void Backend::showRotations(bool open) {
+    if (open && page() == 0) {
+        if (!m_rotations || m_rotations->starts != m_session->rotationGeneration()) {
+            m_rotations = std::make_unique<RotationEditor>();
+            m_rotations->starts = m_session->rotationGeneration();
+        }
+        const int kit = soundIndex();
+        if (kit < 0 || kit >= drums::KitCount || (kit >= drums::Hang && kit <= drums::Cuica)) {
+            m_session->say(tr("Rotations needs a 16-pad drum kit."));
+            open = false;
+        } else if (!m_rotations->open(*m_studio, m_session->view().parts[0], m_session.get())) {
+            m_session->say(tr("Studio busy. Try opening Rotations again."));
+            open = false;
+        } else {
+            m_rotations->kit = kit;
+        }
+    }
+    open = open && page() == 0;
+    if (open != m_rotationsOpen)
+        m_studio->watchRecentDrums(open ? ++m_rotationSubscription : 0);
+    m_rotationsOpen = open;
+    emit rotationsChanged();
+}
+
+void Backend::trackRotations() {
+    auto &editor = *m_rotations;
+    const auto &part = m_session->view().parts[0];
+    if (page() != 0 || tutorialActive() || editor.starts != m_session->rotationGeneration()) {
+        showRotations(false);
+        return;
+    }
+    m_studio->fetchRecentDrums();
+    const auto &recent = m_studio->recentDrums();
+    const double anchor = recent.anchors[editor.slot];
+    const bool recentChanged = recent.subscription != m_lastRotationSubscription || recent.head != editor.recentHead ||
+                               recent.count != editor.recentCount || recent.revision != editor.recentRevision ||
+                               anchor != editor.recentAnchor;
+    editor.recentHead = recent.head;
+    editor.recentCount = recent.count;
+    m_lastRotationSubscription = recent.subscription;
+    editor.recentRevision = recent.revision;
+    editor.recentAnchor = anchor;
+    const bool playing = part.playing >= 0 && part.playing == editor.slot;
+    const int countdown = part.recording >= 0 ? int(std::ceil(part.takeAt - m_session->view().beat)) : 0;
+    const bool finished = m_rotationOverdub && !part.overdub;
+    const bool changed = m_rotationOverdub != part.overdub || m_rotationCountdown != countdown ||
+                         m_rotationTake != part.recording || m_rotationPlaying != playing || recentChanged;
+    m_rotationPlaying = playing;
+    if (part.recording < 0 && m_rotationTake >= 0)
+        editor.armedSlot = -1;
+    m_rotationTake = part.recording;
+    m_rotationCountdown = countdown;
+    m_rotationOverdub = part.overdub;
+    // Reading the studio snapshot copies all clips. Bound the refresh
+    // rate during rolls and always read once more at the end of a pass.
+    const double now = monotonicSeconds();
+    const bool added = part.overdub && now >= editor.nextRefresh && part.playing == editor.slot &&
+                       part.clips[editor.slot].events != int(editor.expected.events.size());
+    if (added)
+        editor.nextRefresh = now + 0.1;
+    if (added || finished || editor.takes != part.takes || editor.kit != soundIndex() ||
+        (part.playing >= 0 && part.playing != editor.slot)) {
+        const bool extended = part.playing == editor.slot && part.clips[editor.slot].events > int(editor.expected.events.size());
+        showRotations(true);
+        if (m_rotationsOpen && !editor.preview && !part.overdub && (finished || extended))
+            m_session->setDrumRotations(editor.slot, editor.expected, rotationData(editor.pattern));
+        return;
+    }
+    // Only a live strike selects a lane. Loop playback lights the pads too.
+    int selected = editor.pad;
+    for (int i = 0; i < drums::PadCount; ++i) {
+        const float strength = part.data[drums::kDataHeard + i];
+        if (strength > editor.heard[i] + 0.01f)
+            selected = i;
+        editor.heard[i] = strength;
+    }
+    if (changed || selected != editor.pad) {
+        editor.pad = selected;
+        emit rotationsChanged();
+    }
+}
+
+void Backend::editRotation(const QString &action, int value, double amount) {
+    if (!m_rotationsOpen || page() != 0)
+        return;
+    auto &editor = *m_rotations;
+    const auto &part = m_session->view().parts[0];
+    if (action == "pad" && value >= 0 && value < drums::PadCount) {
+        editor.pad = value;
+        emit rotationsChanged();
+        return;
+    }
+    if (action == "overdub" && (part.overdub || (!editor.preview && part.recording < 0 && part.queued < 0))) {
+        if (!part.overdub && (part.playing != editor.slot || m_session->paused())) {
+            m_session->say(tr("Play a drum loop first."));
+            return;
+        }
+        sendKey(Qt::Key_F10, 0, true, false, {});
+        sendKey(Qt::Key_F10, 0, false, false, {});
+        return;
+    }
+    if (action == "cancel" && part.recording >= 0 && part.recording == editor.armedSlot) {
+        StudioMsg cancel;
+        cancel.kind = StudioMsg::CancelRecord;
+        cancel.part = 0;
+        if (!m_studio->post(cancel))
+            m_session->say(tr("Drum transport busy. Try again."));
+        return;
+    }
+    const bool capture = action == "capture";
+    if (capture && (editor.preview || part.overdub))
+        return;
+    if (part.recording >= 0 || part.overdub || part.queued >= 0) {
+        m_session->say(tr("Finish recording or switching loops before editing."));
+        return;
+    }
+    if (action == "pass" || action == "first") {
+        if (value < 1 || value > 64 || (value > 2 && value % kBeatsPerBar))
+            return;
+        if (m_session->paused()) {
+            m_session->say(tr("Resume playback before recording."));
+            return;
+        }
+        int slot = 0;
+        while (slot < kClipSlots && part.clips[slot].lengthBeats > 0)
+            ++slot;
+        if (slot == kClipSlots) {
+            m_session->say(tr("No empty drum slot. Free one before recording."));
+            return;
+        }
+        StudioMsg take;
+        take.kind = action == "first" ? StudioMsg::TakeOnHit : StudioMsg::TakeBars;
+        if (action == "first")
+            take.value = value;
+        take.part = 0;
+        take.slot = slot;
+        take.d0 = std::ceil((m_session->view().beat + 1) / kBeatsPerBar) * kBeatsPerBar;
+        take.d1 = take.d0 + value;
+        if (m_studio->post(take)) {
+            editor.armedSlot = slot;
+            editor.takeLength = value;
+        } else
+            m_session->say(tr("Drum transport busy. Try again."));
+        return;
+    }
+    const auto &recent = m_studio->recentDrums();
+    RotationClip next = editor.pattern;
+    bool hasRecent = false;
+    if (capture && recent.subscription == m_rotationSubscription &&
+        recent.revision >= editor.nextCaptureRevision) {
+        const double anchor = editor.expected.length > 0 ? recent.anchors[editor.slot] : 0;
+        for (size_t i = recent.count; i > 0; --i) {
+            const auto &hit = recent.hits[i - 1];
+            if (editor.rememberable(hit)) {
+                next.lanes[hit.c.i[0]].hits.push_back(editor.remembered(hit, anchor));
+                hasRecent = true;
+            }
+        }
+    }
+    if (action == "play" || (capture && !hasRecent)) {
+        if (editor.expected.events.empty()) {
+            m_session->say(capture ? tr("Play a pad first.") : tr("Click the ring to add a hit first."));
+            return;
+        }
+        if (capture && part.playing == editor.slot)
+            return;
+        StudioMsg m;
+        m.kind = part.playing == editor.slot ? StudioMsg::Stop : StudioMsg::Launch;
+        m.part = 0;
+        m.slot = editor.slot;
+        m.value = 2; // Join the loop at its current clock phase.
+        if (!m_studio->post(m))
+            m_session->say(tr("Drum transport busy. Try again."));
+        return;
+    }
+
+    if (editor.preview || (editor.pad == drums::Sub && editor.pattern.heldSub() &&
+                           action != "undo" && action != "redo" && !capture)) {
+        m_session->say(tr("Playback only. Choose another drum or start a new pass."));
+        return;
+    }
+    if (action == "undo" || action == "redo") {
+        auto &history = action == "undo" ? editor.undo : editor.redo;
+        if (history.empty())
+            return;
+        next = history.back();
+    } else if (!capture && !editor.change(next, part, action, value, amount)) {
+        m_session->say(tr("Choose a grid that fits this length in 1–96 steps."));
+        return;
+    }
+    ClipSet::Clip clip;
+    if (!next.compile(clip)) {
+        m_session->say(tr("These rotations exceed 256 beats or 2048 hits. Shorten a lane first."));
+        return;
+    }
+    if (capture || !Studio::sameClip(clip, editor.expected)) {
+        if (action == "undo" || action == "redo") {
+            // Mirror the session history for audible edits. A settings-only
+            // change above never advances the studio's undo stack.
+            if (action == "undo")
+                m_session->undoTake();
+            else
+                m_session->redoTake();
+            ClipSet result;
+            if (!m_studio->readClips(result)) {
+                showRotations(true);
+                return;
+            }
+            auto &actual = result.clips[0][editor.slot];
+            // A reopened clip has rounded positions. The history still
+            // contains the original phases, so compare at song precision.
+            if (!Studio::sameClip(actual, clip) &&
+                (actual.length <= 0 || clip.length <= 0 || clipToJson(0, actual) != clipToJson(0, clip))) {
+                showRotations(true);
+                return;
+            }
+            clip = std::move(actual);
+        } else {
+            const bool launch = capture || (editor.expected.events.empty() && !clip.events.empty() && !loopsPaused());
+            auto expected = editor.expected;
+            if (recent.subscription == m_rotationSubscription)
+                expected.anchor = recent.anchors[editor.slot];
+            clip.anchor = expected.length > 0 ? expected.anchor : 0;
+            if (!m_studio->editClip(0, editor.slot, expected, clip, launch, true, capture ? &recent : nullptr)) {
+                m_session->say(tr("Loop changed or busy. Edit skipped."));
+                showRotations(true);
+                return;
+            }
+            if (!Studio::sameClip(clip, editor.expected))
+                ++editor.takes;
+            if (capture)
+                editor.nextCaptureRevision = recent.revision + 1;
+        }
+    }
+    auto &dest = action == "undo" ? editor.redo : editor.undo;
+    if (dest.size() == kUndoSteps)
+        dest.erase(dest.begin());
+    dest.push_back(std::move(editor.pattern));
+    if (action == "undo")
+        editor.undo.pop_back();
+    else if (action == "redo")
+        editor.redo.pop_back();
+    else
+        editor.redo.clear();
+    editor.pattern = std::move(next);
+    editor.expected = std::move(clip);
+    m_session->setDrumRotations(editor.slot, editor.expected, rotationData(editor.pattern));
+    emit rotationsChanged();
 }

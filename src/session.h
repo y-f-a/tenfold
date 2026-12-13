@@ -227,6 +227,10 @@ public:
     // embeds local Sampler audio files inside the song file.
     QJsonObject saveSong(QString *error = nullptr, bool bundle = false);
     bool openSong(const QJsonObject &doc, QString *error = nullptr);
+    // Editable drum data is attached to the exact clip it describes.
+    void setDrumRotations(int slot, const ClipSet::Clip &clip, const QJsonObject &data);
+    QJsonObject drumRotations(int slot, const ClipSet::Clip &clip) const;
+    uint32_t rotationGeneration() const { return m_rotationGeneration; }
     // Whether there is anything to keep: a clip in any slot.
     bool anythingMade() const;
     // The Song page's song, for an export: its bars (0: no song), and
@@ -407,6 +411,12 @@ private:
     double m_startOverAsked = -1, m_tutorialAsked = -1;
     bool m_tempoSet = false; // tempo was set by the user or a dropped sample: Space keeps it
     std::atomic<uint32_t> m_freshStarts{0};
+    std::atomic<uint32_t> m_rotationGeneration{0};
+    struct DrumRotations {
+        ClipSet::Clip clip;
+        QJsonObject data;
+    };
+    std::array<DrumRotations, kClipSlots> m_drumRotations;
     FilePicker *m_picker = nullptr;
     std::mutex m_pickedLock; // the dialog's answer may come on any thread
     std::vector<std::pair<int, QString>> m_picked; // (part, path) waiting for idle()

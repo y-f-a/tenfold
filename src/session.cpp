@@ -2298,6 +2298,8 @@ bool Session::keepBeforeClearing() {
 }
 
 void Session::clearEverything(bool studio) {
+    m_drumRotations = {};
+    ++m_rotationGeneration;
     if (studio) {
         StudioMsg m;
         m.kind = StudioMsg::ClearAll;
@@ -2546,6 +2548,20 @@ void Session::say(const QString &text) {
     context(m_page).notice(text);
 }
 
+void Session::setDrumRotations(int slot, const ClipSet::Clip &clip, const QJsonObject &data) {
+    std::lock_guard lock(m_lock);
+    if (slot >= 0 && slot < kClipSlots)
+        m_drumRotations[slot] = data.isEmpty() ? DrumRotations{} : DrumRotations{clip, data};
+}
+
+QJsonObject Session::drumRotations(int slot, const ClipSet::Clip &clip) const {
+    std::lock_guard lock(m_lock);
+    if (slot < 0 || slot >= kClipSlots)
+        return {};
+    const auto &saved = m_drumRotations[slot];
+    return !saved.data.isEmpty() && Studio::sameClip(saved.clip, clip) ? saved.data : QJsonObject{};
+}
+
 QJsonObject Session::saveSong(QString *error, bool bundle) {
     std::lock_guard lock(m_lock);
     ClipSet clips;
@@ -2593,9 +2609,19 @@ QJsonObject Session::saveSong(QString *error, bool bundle) {
         if (known && clips.playing[p] < 0 && m_pausedSlots[p] >= 0 && clips.clips[p][m_pausedSlots[p]].length > 0)
             part[QStringLiteral("paused")] = m_pausedSlots[p];
         QJsonArray list;
-        for (int c = 0; known && c < kClipSlots; ++c)
-            if (clips.clips[p][c].length > 0)
-                list.append(clipToJson(c, clips.clips[p][c]));
+        const bool drums = page->spec.name == QLatin1String("Drums");
+        for (int c = 0; known && c < kClipSlots; ++c) {
+            const auto &clip = clips.clips[p][c];
+            if (clip.length <= 0)
+                continue;
+            QJsonObject saved = clipToJson(c, clip);
+            if (drums) {
+                const QJsonObject rotations = drumRotations(c, clip);
+                if (!rotations.isEmpty())
+                    saved[QStringLiteral("rotations")] = rotations;
+            }
+            list.append(saved);
+        }
         part[QStringLiteral("clips")] = list;
         if (known) {
             std::vector<const Command *> sounds;
@@ -2648,6 +2674,7 @@ bool Session::openSong(const QJsonObject &doc, QString *error) {
         int playing = -1, paused = -1;
     };
     std::vector<PartIn> partsIn;
+    std::array<DrumRotations, kClipSlots> drumRotationsIn;
     auto set = std::make_unique<ClipSet>();
     set->parts = m_partCount;
     const QJsonValue partsValue = doc.value(QStringLiteral("parts"));
@@ -2686,6 +2713,11 @@ bool Session::openSong(const QJsonObject &doc, QString *error) {
             if (filled[slot])
                 return fail(QStringLiteral("%1 has two clips in slot %2").arg(name).arg(slot + 1));
             filled[slot] = true;
+            if (name == QLatin1String("Drums")) {
+                const QJsonObject rotations = cv.toObject().value(QStringLiteral("rotations")).toObject();
+                if (!rotations.isEmpty())
+                    drumRotationsIn[slot] = {clip, rotations};
+            }
             set->clips[p][slot] = std::move(clip);
         }
         PartIn in;
@@ -2730,6 +2762,7 @@ bool Session::openSong(const QJsonObject &doc, QString *error) {
         showing.spec.control->enter(*showing.ctx);
         return fail(QStringLiteral("Not opened: the audio isn't answering"));
     }
+    m_drumRotations = std::move(drumRotationsIn);
     // The clips as the studio now has them, so the pages see them as they
     // load (the studio's next view says the same).
     for (int p = 0; p < m_partCount && p < kMaxParts; ++p) {

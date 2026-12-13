@@ -1,5 +1,6 @@
 <RCC>
     <qresource prefix="/">
+        <file alias="RotationPanel.qml">RotationPanel.qml</file>
         <file alias="Main.qml">Main.qml</file>
         <file alias="HelpPage.qml">HelpPage.qml</file>
         <file alias="ExportDialog.qml">ExportDialog.qml</file>

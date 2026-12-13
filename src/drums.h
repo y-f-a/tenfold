@@ -5085,7 +5085,7 @@ public:
     }
     int voiceLayer(int) const override { return -1; } // its voices are its pads
     bool voiceApply(Command &c, float level) const override {
-        if (level <= 0.0f)
+        if (level <= 0.0f || (c.type == Hit && c.f[0] == 0))
             return false;
         c.f[0] = clampf(c.f[0] * level, 0.02f, 1.0f);
         return true;
@@ -5094,6 +5094,8 @@ public:
 
     void command(const Command &c, AudioContext &ctx) override {
         const bool replay = c.id >= (1 << 24) || c.id < 0;
+        if (replay && c.type == Hit && c.f[0] == 0)
+            return; // A silent rotation lane keeps its positions in the clip.
         int delay = 0;
         if (c.t > 0)
             delay = int(std::clamp((c.t - ctx.now()) * double(m_rate), 0.0, double(m_rate)));

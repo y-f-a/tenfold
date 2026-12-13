@@ -42,7 +42,7 @@ class FrameworkTests : public QObject {
                 "ctrlZTakesBackTheNewestLoopAndBringsBackTheOneBefore ctrlZTakesBackThisPagesOwnLoop "
                 "ctrlShiftZBringsBackWhatCtrlZTookBack arrowsJustAfterSpaceSetTheLoopsLength "
                 "theLastLoopStaysResizableUntilAnotherIsMade startingOverSetsTheMixBack ctrlNTwiceStartsOver "
-                "aMelodyThatStartsMidBarLoopsWithoutAGap clipsCanBeCopiedLayeredAndChained "
+                "aMelodyThatStartsMidBarLoopsWithoutAGap clipsCanBeCopiedLayeredAndChained clipEditsCheckContentAndPreservePlayback "
                 "spaceLayersOntoThePlayingLoop aLayerOnAMonoPartPlaysOnAVoiceOfItsOwn "
                 "aLayerLandsWithoutCuttingTheLoop shiftSpaceMakesANewLoopInstead "
                 "spaceWithNothingPlayedMakesNoLoop returnKeysDoWhatThePagesSay aLoopMadeWhilePausedKeepsThePausedLoops aSongSavedPausedOpensReadyToPlay aNewLoopTakesOnlyThePlayingSinceTheLoop startingOverKeepsTheOldSong numberKeysChangePages ctrlKeysMoveTempoAndKey "
@@ -659,6 +659,54 @@ private slots:
         studio.fetchView();
         QCOMPARE(int(studio.view().parts[0].clips[3].lengthBeats), 4);
         QCOMPARE(studio.view().parts[0].clips[3].events, 4);
+    }
+
+    void clipEditsCheckContentAndPreservePlayback() {
+        testkit::play(std::string(kBeat) + "end 3\n", [](Session &s) {
+            auto &studio = *s.studio();
+            ClipSet clips;
+            QVERIFY(studio.readClips(clips));
+            QCOMPARE(clips.playing[0], 0);
+            const auto original = clips.clips[0][0];
+            QVERIFY(!original.events.empty());
+            auto expected = original;
+            expected.anchor += 4;
+            expected.events.front().after = 100;
+            auto replacement = original;
+            replacement.events.front().c.f[7] += 1;
+
+            QVERIFY(studio.editClip(0, 0, expected, replacement, true));
+            QVERIFY(!studio.editClip(0, 0, original, {}, false));
+            QVERIFY(studio.readClips(clips));
+            QVERIFY(Studio::sameClip(clips.clips[0][0], replacement));
+            QCOMPARE(clips.playing[0], 0);
+            QCOMPARE(clips.clips[0][0].anchor, original.anchor);
+
+            StudioMsg msg;
+            msg.kind = StudioMsg::Overdub;
+            msg.value = 1;
+            QVERIFY(studio.post(msg));
+            QVERIFY(!studio.editClip(0, 0, replacement, {}, false));
+            msg.value = 0;
+            QVERIFY(studio.post(msg));
+            // Opening an overdub adds its own undo step even before it writes.
+            msg.kind = StudioMsg::UndoTake;
+            QVERIFY(studio.post(msg));
+            QVERIFY(studio.post(msg));
+            QVERIFY(studio.readClips(clips));
+            QVERIFY(Studio::sameClip(clips.clips[0][0], original));
+            QCOMPARE(clips.playing[0], 0);
+            QCOMPARE(clips.clips[0][0].anchor, original.anchor);
+
+            QVERIFY(studio.editClip(0, 0, original, {}, true));
+            QVERIFY(studio.readClips(clips));
+            QCOMPARE(clips.playing[0], -1);
+            QCOMPARE(clips.clips[0][0].length, 0.0);
+            QVERIFY(clips.clips[0][0].events.empty());
+            QVERIFY(studio.editClip(0, 0, {}, replacement, true));
+            QVERIFY(studio.readClips(clips));
+            QCOMPARE(clips.playing[0], 0);
+        });
     }
 
     void spaceLayersOntoThePlayingLoop() {

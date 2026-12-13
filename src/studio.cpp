@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cmath>
 
+#include "drums.h"
 #include "fx.h"
 
 namespace tf {
@@ -123,6 +124,16 @@ struct Studio::Stems {
 };
 static_assert(Limiter::W - 1 == Studio::kStemLatency, "the stems wait as long as the limiter looks ahead");
 
+struct Studio::ClipEdit {
+    enum State { Pending, Applying, Canceled, Rejected, Applied };
+    std::atomic<State> state{Pending};
+    ClipSet::Clip expected;
+    ClipSet::Clip replacement;
+    bool keepPhase = false;
+    std::vector<size_t> captured;
+    uint64_t captureRevision = 0;
+};
+
 struct Studio::PartState {
     std::unique_ptr<PartEngine> engine;
     bool direct = false; // has a monitor bus, mixed after the limiter: a part that monitors the microphone
@@ -141,9 +152,12 @@ struct Studio::PartState {
     struct Logged {
         double beat;
         Command c;
+        bool recent;
     };
     std::vector<Logged> history;
     size_t historyHead = 0; // total ever written
+    size_t recentConsumed = 0;
+    uint64_t recentRevision = 0;
 
     using Event = ClipEvent;
     struct Clip {
@@ -182,6 +196,7 @@ struct Studio::PartState {
     int overdubSlot = -1;      // the slot that open overdub undo step belongs to
     double overdubLastBeat = -1e18;
     int recording = -1;
+    int waitingBeats = 0; // TakeOnHit, until the first live onset
     double recStart = 0, recEnd = -1, recOrigin = 0;
     int recLayerInto = -1; // a take that lands layered into this slot's clip
     double recFrom = -1e18; // a layer leaves out what was played before this beat
@@ -518,7 +533,8 @@ private:
 
 }
 
-Studio::Studio(float rate) : m_rate(rate), d(std::make_unique<Impl>()) {
+Studio::Studio(float rate)
+    : m_rate(rate), d(std::make_unique<Impl>()), m_recentDrums(std::make_unique<TripleBuffer<RecentDrums>>()) {
     d->rate = rate;
     d->midiTap = &m_midiTap;
     d->midiQueue = &m_midiNotes;
@@ -603,6 +619,21 @@ bool sameLayer0Params(const std::vector<Studio::PartState::Event> &a,
     }
 }
 
+bool sameClipContent(const ClipSet::Clip &expected, double length, const std::vector<ClipEvent> &events) {
+    return expected.length == length &&
+           std::equal(expected.events.begin(), expected.events.end(), events.begin(), events.end(),
+                      [](const ClipEvent &a, const ClipEvent &b) {
+                          return a.pos == b.pos && a.layer == b.layer && a.c.type == b.c.type &&
+                                 a.c.flags == b.c.flags && a.c.id == b.c.id && a.c.t == b.c.t &&
+                                 std::equal(std::begin(a.c.i), std::end(a.c.i), std::begin(b.c.i)) &&
+                                 std::equal(std::begin(a.c.f), std::end(a.c.f), std::begin(b.c.f));
+                      });
+}
+
+}
+
+bool Studio::sameClip(const ClipSet::Clip &a, const ClipSet::Clip &b) {
+    return sameClipContent(a, b.length, b.events);
 }
 
 static void releaseHeld(Studio::PartState &p, Studio::Impl &s) {
@@ -1099,7 +1130,13 @@ void Studio::apply(const StudioMsg &m) {
         // so a loop keeps it there too, not at the earlier time it carries.
         const double b = later ? beatOf(c.t) : std::max(beatOf(c.t), nowBeat);
         if (!(c.flags & Command::NoRecord)) {
-            p->history[p->historyHead % size_t(kHistory)] = {b, c};
+            if (p->recording >= 0 && p->waitingBeats &&
+                (c.type == Command::On || c.type == Command::User || (c.flags & Command::Quantize))) {
+                p->recOrigin = p->recStart = p->recFrom = b;
+                p->recEnd = b + p->waitingBeats;
+                p->waitingBeats = 0;
+            }
+            p->history[p->historyHead % size_t(kHistory)] = {b, c, !p->overdub && p->recording < 0};
             ++p->historyHead;
             if (p->overdub && p->playing >= 0) {
                 auto &clip = p->clips[p->playing];
@@ -1184,9 +1221,11 @@ void Studio::apply(const StudioMsg &m) {
             tr.beat = bar + (s.blockTime - m.d1) * bpm / 60.0;
             // Everything remembered was timed on the old clock: move it onto
             // the new one, so later captures line up too.
-            for (auto &q : m_parts)
+            for (auto &q : m_parts) {
+                ++q->recentRevision;
                 for (auto &lg : q->history)
                     lg.beat = tr.beat + (lg.beat - oldBeat) * bpm / oldBpm;
+            }
             if (m.audio) {
                 makeAudioClip(*p, s, m.slot, bar - len, bar, bar, m.cmd, true, tr.beat > bar);
             } else if (keepTempo) {
@@ -1214,6 +1253,7 @@ void Studio::apply(const StudioMsg &m) {
         if (!p || m.slot < 0 || m.slot >= kClipSlots)
             return;
         p->recording = m.slot;
+        p->waitingBeats = 0;
         p->recStart = nextBar();
         p->recOrigin = p->recStart;
         p->recLayerInto = -1;
@@ -1230,6 +1270,17 @@ void Studio::apply(const StudioMsg &m) {
             p->recEnd = std::max(end, p->recStart + 1.0);
         }
         break;
+    case StudioMsg::TakeOnHit:
+        if (!p || m.slot < 0 || m.slot >= kClipSlots || p->clips[m.slot].length > 0 ||
+            p->recording >= 0 || p->overdub || m.value < 1 || snapLength(m.value) != m.value)
+            return;
+        p->recording = m.slot;
+        p->waitingBeats = m.value;
+        p->recEnd = -1;
+        p->recMaxBars = 16;
+        p->recLayerInto = -1;
+        p->recAudio = p->recRecount = false;
+        break;
     case StudioMsg::TakeBars:
         if (!p || m.slot < 0 || m.slot >= kClipSlots || m.d1 <= m.d0)
             return;
@@ -1237,6 +1288,7 @@ void Studio::apply(const StudioMsg &m) {
         // reaches it, the history between d0 and d1 becomes the clip, its
         // start on d0's bar, so it carries on from d1 without a seam.
         p->recording = m.slot;
+        p->waitingBeats = 0;
         p->recStart = m.d0;
         p->recEnd = m.d1;
         p->recLayerInto = m.value > 0 ? m.value - 1 : -1;
@@ -1331,13 +1383,17 @@ void Studio::apply(const StudioMsg &m) {
             p->overdubWrote = false;
             p->overdubSlot = -1;
         }
+        if (m.value) {
+            p->recentConsumed = p->historyHead;
+            ++p->recentRevision;
+        }
         p->overdub = m.value != 0;
         break;
     case StudioMsg::Launch:
         if (!p || m.slot < 0 || m.slot >= kClipSlots || p->clips[m.slot].length <= 0)
             return;
         if (m.value) {
-            startClip(*p, s, m.slot, nowBeat);
+            startClip(*p, s, m.slot, m.value == 2 ? p->clips[m.slot].anchor : nowBeat);
         } else {
             p->queued = m.slot;
             p->queuedAt = nextBar();
@@ -1357,9 +1413,11 @@ void Studio::apply(const StudioMsg &m) {
         if (idle && bar - nowBeat > 1e-9) {
             const double delta = bar - nowBeat;
             tr.beat += delta;
-            for (auto &q : m_parts)
+            for (auto &q : m_parts) {
+                ++q->recentRevision;
                 for (auto &lg : q->history)
                     lg.beat += delta;
+            }
         }
         const uint64_t which = uint64_t(m.d0);
         for (size_t i = 0; i < m_parts.size() && i < size_t(kMaxParts); ++i) {
@@ -1636,6 +1694,8 @@ void Studio::apply(const StudioMsg &m) {
             q->overdubSlot = -1;
             q->undoCount = 0;
             q->redoCount = 0;
+            q->recentConsumed = q->historyHead;
+            ++q->recentRevision;
             for (int c = 0; c < kClipSlots; ++c) {
                 q->clips[c].events.clear();
                 q->clips[c].length = 0;
@@ -1696,6 +1756,8 @@ void Studio::apply(const StudioMsg &m) {
             q.overdubSlot = -1;
             q.undoCount = 0;
             q.redoCount = 0;
+            q.recentConsumed = q.historyHead;
+            ++q.recentRevision;
             q.engine->silence(false);
             if (pi >= set.parts || pi >= kMaxParts)
                 continue;
@@ -1709,6 +1771,58 @@ void Studio::apply(const StudioMsg &m) {
             }
         }
         m_exchanged.store(m.value, std::memory_order_release);
+        break;
+    }
+    case StudioMsg::EditClip: {
+        auto &edit = *static_cast<ClipEdit *>(m.ptr);
+        auto pending = ClipEdit::Pending;
+        if (!edit.state.compare_exchange_strong(pending, ClipEdit::Applying)) {
+            // The caller timed out before the audio thread took the edit.
+            edit.state.store(ClipEdit::Rejected, std::memory_order_release);
+            break;
+        }
+        if (!p || m.slot < 0 || m.slot >= kClipSlots || p->recording >= 0 || p->overdub) {
+            edit.state.store(ClipEdit::Rejected, std::memory_order_release);
+            break;
+        }
+        auto &clip = p->clips[m.slot];
+        const bool staleCapture = !edit.captured.empty() &&
+            (p->queued >= 0 || p->stopQueued || p->recentRevision != edit.captureRevision ||
+             clip.anchor != edit.expected.anchor || (p->playing >= 0 && p->playing != m.slot));
+        if (!sameClipContent(edit.expected, clip.length, clip.events) || staleCapture) {
+            edit.state.store(ClipEdit::Rejected, std::memory_order_release);
+            break;
+        }
+        auto &replacement = edit.replacement;
+        if (!sameClipContent(replacement, clip.length, clip.events)) {
+            keepForUndo(*p, m.slot);
+            const bool clearBase = replacement.length <= 0 || !sameLayer0Params(clip.events, replacement.events);
+            if (p->playing == m.slot) {
+                if (replacement.length <= 0)
+                    stopClip(*p, s);
+                else
+                    releaseHeld(*p, s);
+            }
+            if (replacement.length <= 0 && p->queued == m.slot)
+                p->queued = -1;
+            clip.events.swap(replacement.events);
+            if (clip.length <= 0 && edit.keepPhase)
+                clip.anchor = replacement.anchor;
+            clip.length = replacement.length;
+            p->engine->clipChanged(m.slot, clearBase);
+            ++p->takes;
+        }
+        if (m.value && p->playing < 0 && clip.length > 0)
+            startClip(*p, s, m.slot, edit.keepPhase ? clip.anchor : nowBeat);
+        if (!edit.captured.empty()) {
+            const auto from = p->historyHead - std::min(p->historyHead, size_t(kHistory));
+            for (const auto index : edit.captured) {
+                if (index >= from && index < p->historyHead)
+                    p->history[index % size_t(kHistory)].recent = false;
+            }
+            ++p->recentRevision;
+        }
+        edit.state.store(ClipEdit::Applied, std::memory_order_release);
         break;
     }
     case StudioMsg::Silence:
@@ -1830,6 +1944,67 @@ bool Studio::writeClips(ClipSet &in) {
     return true;
 }
 
+bool Studio::editClip(int part, int slot, const ClipSet::Clip &expected, const ClipSet::Clip &replacement,
+                      bool launch, bool keepPhase, const RecentDrums *capture) {
+    if (part < 0 || part >= kMaxParts || part >= partCount() || slot < 0 || slot >= kClipSlots ||
+        expected.events.size() > kClipEvents || replacement.events.size() > kClipEvents ||
+        !std::isfinite(replacement.length) || replacement.length < 0)
+        return false;
+    double last = 0;
+    for (const auto &e : replacement.events) {
+        if (!std::isfinite(e.pos) || e.pos < last || e.pos >= replacement.length || e.layer < 0)
+            return false;
+        last = e.pos;
+    }
+
+    std::lock_guard lock(m_clipEditLock);
+    if (m_clipEdit && m_clipEdit->state.load(std::memory_order_acquire) == ClipEdit::Canceled)
+        return false; // the queue still holds this payload
+
+    m_clipEdit = std::make_unique<ClipEdit>();
+    auto &edit = *m_clipEdit;
+    edit.expected = expected;
+    edit.replacement = replacement;
+    edit.keepPhase = keepPhase;
+    if (capture) {
+        edit.captureRevision = capture->revision;
+        edit.captured.reserve(capture->count);
+        for (size_t i = 0; i < capture->count; ++i)
+            edit.captured.push_back(capture->hits[i].index);
+    }
+    if (edit.replacement.events.empty())
+        edit.replacement.length = 0;
+    edit.replacement.events.reserve(kClipEvents);
+    StudioMsg m;
+    m.kind = StudioMsg::EditClip;
+    m.part = part;
+    m.slot = slot;
+    m.value = launch;
+    m.ptr = &edit;
+    if (!post(m)) {
+        m_clipEdit.reset();
+        return false;
+    }
+
+    const std::thread::id renderer = m_renderer.load(std::memory_order_acquire);
+    if (renderer == std::thread::id() || renderer == std::this_thread::get_id())
+        drain();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (;;) {
+        const auto state = edit.state.load(std::memory_order_acquire);
+        if (state == ClipEdit::Rejected || state == ClipEdit::Applied) {
+            m_clipEdit.reset();
+            return state == ClipEdit::Applied;
+        }
+        if (state == ClipEdit::Pending && std::chrono::steady_clock::now() >= until) {
+            auto pending = ClipEdit::Pending;
+            if (edit.state.compare_exchange_strong(pending, ClipEdit::Canceled))
+                return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 void Studio::render(float *out, int frames) {
     const auto t0 = std::chrono::steady_clock::now();
     m_renderer.store(std::this_thread::get_id(), std::memory_order_release);
@@ -1935,7 +2110,7 @@ void Studio::renderBlock(float *outL, float *outR, int n) {
             stopClip(p, s);
         if (p.queued >= 0 && p.queuedAt < b1)
             startClip(p, s, p.queued, p.queuedAt);
-        if (p.recording >= 0) {
+        if (p.recording >= 0 && !p.waitingBeats) {
             const double maxEnd = p.recStart + kBeatsPerBar * p.recMaxBars;
             const double end = p.recEnd >= 0 ? std::min(p.recEnd, maxEnd) : maxEnd;
             if (end < b1) {
@@ -2516,6 +2691,30 @@ void Studio::publish() {
     const uint32_t w = m_scopeWrite.load(std::memory_order_relaxed);
     for (int i = 0; i < 256; ++i)
         v.scope[i] = m_scope[(w - 1024u + uint32_t(i) * 4u) & (kScopeSize - 1)];
+    const auto subscription = m_recentDrumSubscription.load(std::memory_order_relaxed);
+    if (subscription && !m_parts.empty()) {
+        const PartState &p = *m_parts[0];
+        auto &recent = m_recentDrums->back();
+        recent.count = 0;
+        recent.head = p.historyHead;
+        recent.revision = p.recentRevision;
+        recent.subscription = subscription;
+        for (int slot = 0; slot < kClipSlots; ++slot)
+            recent.anchors[slot] = p.clips[slot].anchor;
+        const auto from = std::max(p.recentConsumed, p.historyHead - std::min(p.historyHead, size_t(kHistory)));
+        if (!p.overdub && p.recording < 0) {
+            for (size_t i = p.historyHead; i > from && recent.count < recent.hits.size(); --i) {
+                const auto &logged = p.history[(i - 1) % size_t(kHistory)];
+                if (logged.beat <= tr.beat - RecentDrums::beats)
+                    continue;
+                const auto &c = logged.c;
+                if (logged.recent && logged.beat <= tr.beat && c.type == drums::Hit &&
+                    c.i[0] >= 0 && c.i[0] < drums::PadCount)
+                    recent.hits[recent.count++] = {i - 1, logged.beat, c};
+            }
+        }
+        m_recentDrums->publish();
+    }
     m_views.publish();
 }
 

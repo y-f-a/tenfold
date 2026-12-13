@@ -428,6 +428,27 @@ ApplicationWindow {
                     }
                 }
 
+                RotationPanel {
+                    visible: backend.rotationsOpen
+                    Layout.fillWidth: win.stacked
+                    Layout.fillHeight: !win.stacked
+                    Layout.preferredWidth: win.stacked ? -1 : Math.max(win.sideWidth, Math.min(440, win.width * 0.32))
+                    Layout.preferredHeight: win.stacked ? Math.min(320, win.height / 2) : -1
+                    rotationState: backend.rotationState
+                    metronome: backend.metronome
+                    bpm: backend.bpm
+                    onTempoRequested: delta => backend.shiftTempo(delta)
+                    onMetronomeRequested: backend.toggleMetronome()
+                    trackpadPlaying: win.playing
+                    trackpadStarting: backend.padState === Backend.Starting
+                    trackpadError: backend.padState === Backend.Failed ? backend.error : ""
+                    playheadBeat: backend.rotationBeat
+                    playheadPhase: !rotationState.playing || playheadBeat < 0 ? -1 : (playheadBeat / beats) % 1
+                    onEdit: (action, value, amount) => backend.editRotation(action, value, amount)
+                    onCloseRequested: backend.showRotations(false)
+                    onTrackpadToggleRequested: backend.togglePlay()
+                }
+
                 // The panel: the clock and key every part shares, what's ready,
                 // the readouts, and the buttons. Beside the pad it is one column
                 // or two; under it, two, the buttons in as many columns as fit.
@@ -435,15 +456,26 @@ ApplicationWindow {
                 // rather than lose any of it off the edge.
                 Flickable {
                     id: panelView
+                    visible: !backend.rotationsOpen
+                    readonly property int editorHeight: rotationsButton.visible ? 40 : 0
+                    PanelButton {
+                        id: rotationsButton
+                        visible: backend.page === 0 && !backend.tutorialActive
+                        width: panel.width
+                        height: 32
+                        label: qsTr("DRUM ROTATIONS")
+                        color: win.amber
+                        onClicked: backend.showRotations(true)
+                    }
                     Layout.fillWidth: win.stacked
                     Layout.fillHeight: !win.stacked
                     Layout.preferredWidth: win.stacked ? -1 : win.arrangement === 1 ? win.wideWidth : win.sideWidth
                     Layout.maximumWidth: win.stacked ? Number.POSITIVE_INFINITY : Layout.preferredWidth
                     // Under the pad, the tutorial gets room to be read.
                     Layout.preferredHeight: win.stacked ? Math.max(panel.Layout.minimumHeight, backend.tutorialActive ? win.stackHeight : 0) : -1
-                    readonly property bool scrolls: panel.Layout.minimumHeight > height + 1
+                    readonly property bool scrolls: panel.Layout.minimumHeight + editorHeight > height + 1
                     contentWidth: width
-                    contentHeight: panel.height
+                    contentHeight: panel.height + editorHeight
                     clip: scrolls
                     interactive: scrolls
                     boundsBehavior: Flickable.StopAtBounds
@@ -451,9 +483,10 @@ ApplicationWindow {
 
                     GridLayout {
                         id: panel
+                        y: panelView.editorHeight
                         // Clear of the scroll bar, whatever its style makes its width.
                         width: panelView.width - (panelView.scrolls ? panelBar.width + 4 : 0)
-                        height: Math.max(panelView.height, Layout.minimumHeight)
+                        height: Math.max(panelView.height - panelView.editorHeight, Layout.minimumHeight)
                         columns: win.arrangement === 0 ? 1 : 2
                         columnSpacing: 16
                         rowSpacing: 12

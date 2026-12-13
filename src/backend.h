@@ -52,6 +52,8 @@ public:
     QImage requestImage(const QString &id, QSize *size, const QSize &requested) override;
 };
 
+namespace tf { class RotationEditor; }
+
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(int padState READ padState NOTIFY changed)
@@ -61,6 +63,9 @@ class Backend : public QObject {
     Q_PROPERTY(bool padNeedsPassword READ padNeedsPassword NOTIFY changed)
     // The pad was put down only because tenfold went behind another window.
     Q_PROPERTY(bool padAway READ padAway NOTIFY changed)
+    Q_PROPERTY(bool rotationsOpen READ rotationsOpen NOTIFY rotationsChanged)
+    Q_PROPERTY(QVariantMap rotationState READ rotationState NOTIFY rotationsChanged)
+    Q_PROPERTY(double rotationBeat READ rotationBeat NOTIFY frame)
     Q_PROPERTY(int page READ page WRITE setPage NOTIFY pageChanged)
     Q_PROPERTY(int pageCount READ pageCount CONSTANT)
     Q_PROPERTY(QStringList pageNames READ pageNames CONSTANT)
@@ -210,6 +215,11 @@ public:
     QString padName() const;
     bool padNeedsPassword() const;
     bool padAway() const { return m_pausedByFocus; }
+    bool rotationsOpen() const { return m_rotationsOpen; }
+    QVariantMap rotationState() const;
+    double rotationBeat() const;
+    Q_INVOKABLE void showRotations(bool open);
+    Q_INVOKABLE void editRotation(const QString &action, int value, double amount);
     int page() const { return m_session->page(); }
     void setPage(int page);
     int pageCount() const { return m_session->pageCount(); }
@@ -335,10 +345,10 @@ public:
     Q_INVOKABLE void saveSong() { m_songs->save(); }
     Q_INVOKABLE void saveSongAs() { m_songs->saveAs(); }
     Q_INVOKABLE void collectAndSaveSong() { m_songs->collectAndSave(); }
-    Q_INVOKABLE void openSong() { m_songs->open(); }
+    Q_INVOKABLE void openSong() { showRotations(false); m_songs->open(); }
     // A song the system hands over (a song file opened from the Finder).
-    void openSongFile(const QString &path) { m_songs->openFrom(path); }
-    Q_INVOKABLE void reopenLastSong() { m_songs->reopenLast(); }
+    void openSongFile(const QString &path) { showRotations(false); m_songs->openFrom(path); }
+    Q_INVOKABLE void reopenLastSong() { showRotations(false); m_songs->reopenLast(); }
 
     // Settings, hardware pickers, permissions, Link & MIDI.
     QVariantList audioOutputs() const;
@@ -442,6 +452,7 @@ public:
 signals:
     void changed();
     void frame();
+    void rotationsChanged();
     void pageChanged();
     void noticeChanged();
     void exportChanged();
@@ -455,6 +466,14 @@ signals:
 
 private:
     void tick();
+    void trackRotations();
+    std::unique_ptr<tf::RotationEditor> m_rotations;
+    bool m_rotationsOpen = false;
+    bool m_rotationPlaying = false;
+    uint64_t m_rotationSubscription = 0, m_lastRotationSubscription = 0;
+    int m_rotationTake = -1;
+    bool m_rotationOverdub = false;
+    int m_rotationCountdown = 0;
     // Taking and putting down the pad, leaving alone whether it was put
     // down for the player (m_pausedByFocus).
     void take();

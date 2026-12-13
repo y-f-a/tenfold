@@ -1,10 +1,12 @@
 // The Drums page: its sounds, its timing, and every gesture it promises.
 
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <climits>
 #include <vector>
 
 #include "drums.h"
+#include "rotationeditor.h"
 #include "testkit.h"
 
 using namespace tf;
@@ -368,10 +370,479 @@ class DrumsTests : public QObject {
     Q_OBJECT
     // The tests bin/test runs while developing; the rest run with --full.
     Q_CLASSINFO("dev",
+                "rotationPreservesLooseTimingUnderSwingAndQuantise rotationEditsWrapAndKeepStackedHits "
+                "rotationMutatesOneSubdivision rotationsPreserveHeld808 rotationsRecordFromFirstHit rotationsCaptureRecentHits rotationCopiesIndependentBars "
+                "rotationPresetAndLengthRespectGridBounds rotationClipPreservesLooseHitsAndTheirCommands "
+                "rotationClipCompilesIndependentPeriodsAndSilentLanes rotationsEditAndReplayAnActualTake "
                 "fingersPlayAndStayFinite velocityMatters theKickIsTunedToTheKey keysArePads shiftedPunctuationPlaysAndLetsGo spaceLoopsTheDrums "
                 "clipsDontDoubleWhatWasJustPlayedLive patternsAreWhatTheKitsPromise aSongKeepsTheDrumsSettings "
                 "aSongFileOfNonsenseLeavesTheDrumsSane anyDegreeAClipSaysIsSafe")
 private slots:
+    void rotationsRecordFromFirstHit() {
+        Studio studio(kRate);
+        Session session(&studio);
+        auto run = [&](double beats) {
+            float buf[384 * 2];
+            for (int i = 0; i < beats * kSpb * kRate / 384; ++i)
+                studio.render(buf, 384);
+            session.refresh();
+        };
+        auto hit = [&](int pad) {
+            StudioMsg m;
+            m.kind = StudioMsg::ToPart;
+            m.part = 0;
+            m.cmd.type = drums::Hit;
+            m.cmd.flags = Command::Quantize;
+            m.cmd.i[0] = pad;
+            m.cmd.f[0] = 0.8f;
+            return studio.post(m);
+        };
+        StudioMsg arm;
+        arm.kind = StudioMsg::TakeOnHit;
+        arm.part = 0;
+        arm.slot = 1;
+        arm.value = 8;
+        StudioMsg cancel = arm;
+        cancel.kind = StudioMsg::CancelRecord;
+        QVERIFY(studio.post(arm));
+        run(0.25);
+        QVERIFY(studio.post(cancel));
+        QVERIFY(hit(drums::Clap));
+        run(0.5);
+        QCOMPARE(session.view().parts[0].recording, -1);
+
+        QVERIFY(studio.post(arm));
+        run(9.25); // Longer than the whole take, and off the bar line.
+        QCOMPARE(session.view().parts[0].clips[1].events, 0);
+        QCOMPARE(session.view().parts[0].takes, 0u);
+        QVERIFY(hit(drums::Kick));
+        run(5);
+        QCOMPARE(session.view().parts[0].recording, 1);
+        QVERIFY(hit(drums::Snare));
+        run(3.25);
+        const auto &part = session.view().parts[0];
+        QCOMPARE(part.playing, 1);
+        QCOMPARE(part.recording, -1);
+        RotationEditor editor;
+        QVERIFY(editor.open(studio, part));
+        QCOMPARE(editor.expected.length, 8.0);
+        QCOMPARE(editor.expected.events.size(), size_t(2));
+        QCOMPARE(editor.expected.events[0].pos, 0.0);
+        QCOMPARE(editor.expected.events[0].c.i[0], int(drums::Kick));
+        QCOMPARE(editor.expected.events[1].c.i[0], int(drums::Snare));
+        QVERIFY(editor.expected.events[1].pos > 4);
+        QCOMPARE(editor.pattern.lanes[drums::Kick].steps, 32);
+    }
+
+    void rotationCopiesIndependentBars() {
+        RotationEditor editor;
+        RotationClip pattern;
+        auto &lane = pattern.lanes[editor.pad];
+        QVERIFY(lane.resize(16));
+        lane.swing = 35;
+        lane.quantise = true;
+        lane.cycle(17, {});
+        lane.cycle(17, {});
+        lane.cycle(39, {});
+        PartView part{};
+        QVERIFY(editor.change(pattern, part, "copyBar", 1, 0));
+        QCOMPARE(lane.hits.size(), size_t(4));
+        for (int bar = 0; bar < 4; ++bar) {
+            QVERIFY(lane.hits[bar].ghost);
+            QCOMPARE(lane.step(lane.hits[bar]), bar * 16 + 1);
+        }
+        lane.cycle(49, {});
+        QCOMPARE(lane.hits.size(), size_t(3));
+        QVERIFY(!editor.change(pattern, part, "copyBar", 3, 0));
+        QCOMPARE(lane.hits.size(), size_t(3));
+    }
+
+    void rotationsCaptureRecentHits() {
+        Studio studio(kRate);
+        Session session(&studio);
+        auto run = [&](double beats) {
+            float buf[384 * 2];
+            for (int i = 0; i < beats * kSpb * kRate / 384; ++i)
+                studio.render(buf, 384);
+            session.refresh();
+            studio.fetchRecentDrums();
+        };
+        auto hit = [&](int pad) {
+            StudioMsg m;
+            m.kind = StudioMsg::ToPart;
+            m.cmd.type = drums::Hit;
+            m.cmd.flags = Command::Quantize;
+            m.cmd.i[0] = pad;
+            m.cmd.f[0] = 0.8f;
+            return studio.post(m);
+        };
+        RotationEditor editor;
+        QVERIFY(editor.open(studio, session.view().parts[0]));
+        QCOMPARE(editor.pattern.lanes[drums::Kick].steps, 64);
+        QVERIFY(editor.pattern.lanes[drums::Kick].quantise);
+        QVERIFY(hit(drums::Clap));
+        run(16.25);
+        QCOMPARE(studio.recentDrums().subscription, uint64_t(0));
+        studio.watchRecentDrums(1);
+        QVERIFY(hit(drums::Kick));
+        run(0.25);
+        const auto &recent = studio.recentDrums();
+        QCOMPARE(recent.subscription, uint64_t(1));
+        QCOMPARE(recent.count, size_t(1));
+        const auto &kick = recent.hits[0];
+        QCOMPARE(kick.c.i[0], int(drums::Kick));
+
+        auto &lane = editor.pattern.lanes[drums::Kick];
+        QVERIFY(lane.resize(5));
+        auto recorded = editor.remembered(kick, 0);
+        QVERIFY(std::abs(recorded.phase * 5 - std::fmod(kick.beat, 5)) < 1e-9);
+        lane.hits.push_back(recorded);
+        ClipSet::Clip clip;
+        QVERIFY(editor.pattern.compile(clip));
+        QCOMPARE(clip.events.size(), size_t(1));
+        QCOMPARE(clip.events.front().pos, lane.time(recorded));
+
+        // A hit received while Space commits belongs to the next capture.
+        QVERIFY(hit(drums::Snare));
+        QVERIFY(studio.editClip(0, editor.slot, editor.expected, clip, true, true, &recent));
+        QVERIFY(!studio.editClip(0, editor.slot, clip, clip, true, true, &recent));
+        run(0.25);
+        QCOMPARE(studio.recentDrums().count, size_t(1));
+        QCOMPARE(studio.recentDrums().hits[0].c.i[0], int(drums::Snare));
+        const auto &part = session.view().parts[0];
+        QCOMPARE(part.playing, editor.slot);
+        QVERIFY(std::abs(part.clips[editor.slot].phase * 5 - std::fmod(session.view().beat, 5)) < 1e-6);
+    }
+
+    void rotationsPreserveHeld808() {
+        bool checked = false;
+        testkit::play("page 0 1\ntap 0.5 0.12 0.12\ndown 1.0 1 0.125 0.375\n"
+                      "glide 1.5 1.7 1 0.225 0.375\nup 1.8 1\ntap 2 0.38 0.12\nkey 2.5 Space\nend 4\n",
+                      [&](Session &session) {
+            RotationEditor editor;
+            const auto &part = session.view().parts[0];
+            QVERIFY(editor.open(*session.studio(), part));
+            QVERIFY(editor.pattern.heldSub());
+            QCOMPARE(editor.pattern.lanes[drums::Sub].hits.size(), size_t(1));
+            const auto &original = editor.expected;
+            for (auto type : {Command::On, Command::Move, Command::Off})
+                QVERIFY(std::any_of(original.events.begin(), original.events.end(),
+                                    [type](const ClipEvent &e) { return e.c.type == type; }));
+            editor.pad = drums::Hat;
+            QVERIFY(editor.change(editor.pattern, part, "cycle", 1, 0));
+            ClipSet::Clip edited;
+            QVERIFY(editor.pattern.compile(edited));
+            QCOMPARE(edited.events.size(), original.events.size() + 1);
+            std::erase_if(edited.events, [](const ClipEvent &e) {
+                return e.c.type == drums::Hit && e.c.i[0] == drums::Hat;
+            });
+            QVERIFY(Studio::sameClip(original, edited));
+            checked = true;
+        });
+        QVERIFY(checked);
+    }
+
+    void rotationsEditAndReplayAnActualTake() {
+        bool checked = false;
+        testkit::play("page 0 1\ntap 0.5 0.12 0.12\ntap 1 0.38 0.12\ntap 1.5 0.12 0.12\n"
+                      "tap 2 0.38 0.12\nkey 2.5 Space\nend 4\n", [&](Session &session) {
+            Studio &studio = *session.studio();
+            RotationEditor editor;
+            const auto &part = session.view().parts[0];
+            QVERIFY(editor.open(studio, part));
+            QCOMPARE(editor.expected.events.size(), size_t(4));
+            editor.pad = drums::Hat;
+            auto &next = editor.pattern;
+            QVERIFY(editor.change(next, part, "length", 5, 0));
+            QVERIFY(editor.change(next, part, "triplet", 0, 0));
+            QVERIFY(editor.change(next, part, "cycle", 1, 0));
+            QVERIFY(editor.change(next, part, "cycle", 1, 0));
+            QVERIFY(editor.change(next, part, "swing", 35, 0));
+            ClipSet::Clip clip;
+            QVERIFY(next.compile(clip));
+            QCOMPARE(clip.length, 20.0);
+            QCOMPARE(clip.events.size(), size_t(24));
+            QVERIFY(studio.editClip(0, editor.slot, editor.expected, clip, false));
+            float samples[768];
+            bool heardHat = false;
+            for (int i = 0; i < 400; ++i) {
+                studio.render(samples, 384);
+                session.refresh();
+                heardHat |= session.view().parts[0].data[drums::kDataHeardReplay + drums::Hat] > 0;
+                for (float sample : samples)
+                    QVERIFY(std::isfinite(sample));
+            }
+            QVERIFY(heardHat);
+            session.setDrumRotations(editor.slot, clip, rotationData(next));
+            QString error;
+            const auto song = session.saveSong(&error);
+            QVERIFY2(!song.isEmpty(), qPrintable(error));
+            const auto disk = QJsonDocument::fromJson(songJson(song)).object();
+            const auto generation = session.rotationGeneration();
+            QVERIFY2(session.openSong(disk, &error), qPrintable(error));
+            QVERIFY(session.rotationGeneration() != generation);
+            RotationEditor reopened;
+            QVERIFY(reopened.open(studio, session.view().parts[0], &session));
+            const auto &hat = reopened.pattern.lanes[drums::Hat];
+            QCOMPARE(hat.length, 5.0);
+            QCOMPARE(hat.swing, 35);
+            QVERIFY(hat.triplet);
+            QCOMPARE(hat.hits.size(), size_t(1));
+            QVERIFY(hat.hits.front().ghost);
+            QCOMPARE(reopened.pattern.lanes[drums::Kick].length, 4.0);
+            auto invalid = rotationData(next);
+            invalid["commands"] = QJsonArray{};
+            RotationClip fallback;
+            QVERIFY(!restoreRotations(invalid, reopened.expected, fallback));
+            auto stale = reopened.expected;
+            stale.events.pop_back();
+            QVERIFY(session.drumRotations(reopened.slot, stale).isEmpty());
+            QVERIFY(!restoreRotations(rotationData(next), stale, fallback));
+            // An older song with exactly the same music has no editor state.
+            session.setDrumRotations(reopened.slot, reopened.expected, {});
+            const auto legacy = session.saveSong(&error);
+            QVERIFY2(session.openSong(legacy, &error), qPrintable(error));
+            RotationEditor flat;
+            QVERIFY(flat.open(studio, session.view().parts[0], &session));
+            QCOMPARE(flat.pattern.lanes[drums::Hat].length, 20.0);
+            ClipSet saved;
+            QVERIFY(studio.readClips(saved));
+            QCOMPARE(saved.clips[0][editor.slot].events.size(), size_t(24));
+            QCOMPARE(saved.clips[0][editor.slot].length, 20.0);
+            checked = true;
+        });
+        QVERIFY(checked);
+    }
+
+    void rotationPreservesLooseTimingUnderSwingAndQuantise() {
+        Rotation r;
+        Rotation::Hit hit{0.0625 / r.length, {}};
+        QCOMPARE(r.time(hit), 0.0625);
+        r.swing = 100;
+        QCOMPARE(r.time(hit), 0.09375);
+        r.quantise = true;
+        QCOMPARE(r.time(hit), 0.0);
+        r.quantise = false;
+        r.swing = 0;
+        QCOMPARE(r.time(hit), 0.0625);
+
+        QVERIFY(r.preset(8, true));
+        QCOMPARE(r.steps, 12);
+        r.swing = 50;
+        // The pair spanning the second beat delays its on-beat triplet.
+        QCOMPARE(r.gridTime(3), 3.25 / 3);
+        QCOMPARE(r.gridTime(6), 2.0);
+        r.steps = 5;
+        QCOMPARE(r.gridTime(3), 2.6);
+        QCOMPARE(r.gridTime(4.5), 3.6);
+        r.steps = 1;
+        QCOMPARE(r.gridTime(0.5), 2.0);
+    }
+
+    void rotationEditsWrapAndKeepStackedHits() {
+        Rotation r;
+        r.rotate(-1);
+        Rotation::Hit late{0, {}};
+        r.place(late, 0);
+        QCOMPARE(r.step(late), 0);
+        r.nudge(late, -0.0625);
+        QCOMPARE(r.time(late), 3.9375);
+        QCOMPARE(r.step(late), 0);
+        r.hits.push_back(late);
+
+        Command strike;
+        strike.id = 3;
+        Rotation::Hit downbeat{0, strike};
+        r.place(downbeat, 0);
+        r.hits.push_back(downbeat);
+        r.cycle(0, strike);
+        QVERIFY(!r.hits[0].ghost);
+        QVERIFY(r.hits[1].ghost);
+        r.cycle(0, strike);
+        QCOMPARE(r.hits.size(), size_t(1));
+        QCOMPARE(r.time(r.hits.front()), 3.9375);
+
+        r.cycle(1, strike);
+        QCOMPARE(r.hits.back().c.id, 3);
+        QCOMPARE(r.time(r.hits.back()), 0.25);
+        QVERIFY(!r.hits.back().ghost);
+    }
+
+    void rotationMutatesOneSubdivision() {
+        Rotation r;
+        r.mutate(0);
+        QVERIFY(r.hits.empty());
+        QVERIFY(r.preset(8, true));
+        r.rotate(2);
+        r.swing = 40;
+        Command sound;
+        sound.f[0] = 0.7f;
+        r.cycle(0, sound);
+        r.nudge(r.hits[0], 0.02);
+        r.mutate(0); // Pickup before the downbeat wraps to the final triplet.
+        QCOMPARE(r.hits.size(), size_t(2));
+        QCOMPARE(r.step(r.hits[1]), 11);
+        QCOMPARE(r.hits[1].c.f[0], 0.7f);
+        QVERIFY(r.hits[1].ghost);
+        r.mutate(1); // The occupied downbeat forces a move backwards.
+        QCOMPARE(r.hits.size(), size_t(2));
+        QCOMPARE(r.step(r.hits[1]), 10);
+        QVERIFY(r.hits[1].ghost);
+        r.swing = 0;
+        QCOMPARE(r.time(r.hits[1]), 10.0 / 3 + 0.02);
+        QCOMPARE(r.time(r.hits[0]), 0.02);
+        QVERIFY(!r.hits[0].ghost);
+
+        RotationEditor editor;
+        auto &lane = editor.pattern.lanes[editor.pad];
+        PartView part{};
+        QVERIFY(editor.change(editor.pattern, part, "fill", 0, 0));
+        QVERIFY(editor.change(editor.pattern, part, "mutate", 0, 0));
+        QCOMPARE(lane.hits.size(), size_t(16));
+        int ghosts = 0;
+        for (const auto &h : lane.hits)
+            if (h.ghost) {
+                QVERIFY(lane.step(h) % 4 != 0);
+                ++ghosts;
+            }
+        QCOMPARE(ghosts, 1);
+    }
+
+    void rotationPresetAndLengthRespectGridBounds() {
+        Rotation r;
+        QVERIFY(r.preset(4, true));
+        QCOMPARE(r.steps, 6);
+        QVERIFY(r.resize(3));
+        QCOMPARE(r.length, 3.0);
+        QCOMPARE(r.steps, 6);
+        QCOMPARE(r.division, 0);
+        QVERIFY(!r.triplet);
+        QVERIFY(!r.preset(4, true));
+        QCOMPARE(r.steps, 6);
+        QVERIFY(!r.resize(0));
+        QVERIFY(!r.resize(3.5));
+        QVERIFY(!r.resize(257));
+        QCOMPARE(r.length, 3.0);
+
+        QVERIFY(r.resize(8));
+        QVERIFY(r.preset(32, true));
+        QCOMPARE(r.steps, 96);
+        QVERIFY(r.resize(32));
+        QCOMPARE(r.steps, 96);
+        QCOMPARE(r.division, 0);
+    }
+
+    void rotationClipPreservesLooseHitsAndTheirCommands() {
+        ClipSet::Clip input;
+        input.length = 5;
+        input.anchor = 8.5;
+        Command hit;
+        hit.type = drums::Hit;
+        hit.i[0] = drums::Hat;
+        hit.i[2] = drums::Trap + 1;
+        hit.flags = Command::Quantize;
+        hit.f[1] = 0.3f;
+        hit.f[6] = 0.4f;
+        hit.f[0] = 0.7f;
+        input.events.push_back({0.12, hit});
+        hit.f[0] = 0.5f;
+        input.events.push_back({0.13, hit});
+
+        RotationClip rotation;
+        QVERIFY(rotation.load(input));
+        QCOMPARE(rotation.lanes[drums::Hat].steps, 20);
+        ClipSet::Clip output;
+        QVERIFY(rotation.compile(output));
+        QCOMPARE(output.length, input.length);
+        QCOMPARE(output.anchor, input.anchor);
+        QCOMPARE(output.events.size(), size_t(2));
+        for (size_t i = 0; i < input.events.size(); ++i) {
+            QCOMPARE(output.events[i].pos, input.events[i].pos);
+            QCOMPARE(output.events[i].c.flags, hit.flags);
+            QCOMPARE(output.events[i].c.i[2], hit.i[2]);
+            QCOMPARE(output.events[i].c.f[0], input.events[i].c.f[0]);
+            QCOMPARE(output.events[i].c.f[1], hit.f[1]);
+            QCOMPARE(output.events[i].c.f[6], hit.f[6]);
+        }
+
+        input.events[0].layer = 1;
+        QVERIFY(rotation.load(input));
+        QVERIFY(rotation.compile(output));
+        QCOMPARE(output.events[0].layer, 1);
+        RotationClip layered;
+        QVERIFY(restoreRotations(rotationData(rotation), output, layered));
+        QCOMPARE(layered.lanes[drums::Hat].hits.front().layer, 1);
+        input.events[0].layer = kClipLayers;
+        QVERIFY(!rotation.load(input));
+        input.events[0].layer = 0;
+        input.events[0].c.type = Command::On;
+        QVERIFY(!rotation.load(input));
+        input.events[0].c.type = drums::Hit;
+        input.length = 5.5;
+        QVERIFY(!rotation.load(input));
+        input.length = 35;
+        QVERIFY(rotation.load(input));
+        QVERIFY(rotation.compile(output));
+        QCOMPARE(output.length, 35.0);
+        input.length = 257;
+        QVERIFY(!rotation.load(input));
+        QCOMPARE(rotation.lanes[drums::Hat].hits.size(), size_t(2));
+    }
+
+    void rotationClipCompilesIndependentPeriodsAndSilentLanes() {
+        RotationClip rotation;
+        auto &kick = rotation.lanes[drums::Kick];
+        auto &hat = rotation.lanes[drums::Hat];
+        QVERIFY(kick.resize(3));
+        QVERIFY(hat.resize(4));
+        Command hit;
+        hit.type = drums::Hit;
+        hit.i[0] = drums::Kick;
+        hit.f[0] = 0.8f;
+        kick.hits.push_back({0, hit});
+        hit.i[0] = drums::Hat;
+        hit.f[0] = 0.6f;
+        hat.hits.push_back({0.25, hit});
+        hit.f[0] = 0.9f;
+        hat.hits.push_back({0.26, hit, true});
+        hat.quantise = true;
+        hat.level = 50;
+        hat.solo = true;
+
+        ClipSet::Clip output;
+        QVERIFY(rotation.compile(output));
+        QCOMPARE(output.length, 12.0);
+        QCOMPARE(output.events.size(), size_t(7));
+        QCOMPARE(output.events[0].pos, 0.0);
+        QCOMPARE(output.events[0].c.f[0], 0.0f);
+        QCOMPARE(output.events[1].pos, 1.0);
+        QCOMPARE(output.events[1].c.f[0], 0.3f);
+        QCOMPARE(output.events[5].pos, 9.0);
+        QCOMPARE(output.events[6].pos, 9.0);
+        hat.mute = true;
+        QVERIFY(rotation.compile(output));
+        QCOMPARE(output.events.size(), size_t(7));
+        RotationClip reopened;
+        QVERIFY(reopened.load(output));
+        QCOMPARE(reopened.lanes[drums::Kick].level, 0);
+        QCOMPARE(reopened.lanes[drums::Hat].level, 0);
+        QVERIFY(reopened.lanes[drums::Hat].hits.front().c.f[0] > 0);
+
+        QVERIFY(kick.resize(31));
+        QVERIFY(hat.resize(32));
+        QVERIFY(!rotation.compile(output));
+        QCOMPARE(output.length, 12.0);
+        QVERIFY(kick.resize(1));
+        kick.hits.resize(65, kick.hits.front());
+        QVERIFY(!rotation.compile(output));
+        QCOMPARE(output.length, 12.0);
+
+        QVERIFY(rotation.load({}));
+        QVERIFY(rotation.compile(output));
+        QCOMPARE(output.length, 0.0);
+        QVERIFY(output.events.empty());
+    }
+
     // Shift+, arrives as <, Shift+. as >: an accent still plays the pad,
     // and a key let go after Shift (or before it) lets the pad go. On the
     // Lead page the same for its piano rows.

@@ -6,6 +6,7 @@
 // queue; the session (touch and UI threads) is its only producer.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <functional>
 #include <iterator>
@@ -60,7 +61,7 @@ struct StudioMsg {
                      // what the part played between them becomes a loop at d1
         CancelRecord,// part: a recording or a waiting take is called off
         Overdub,     // part, value = on
-        Launch,      // part, slot, value = now
+        Launch,      // part, slot, value: 0 at next bar, 1 now from the start, 2 now in phase
         Stop,        // part, value = now
         Clear,       // part, slot
         SetChannel,  // part, slot = channel, f = value, d0 = when (touch clock; 0 = now)
@@ -79,6 +80,7 @@ struct StudioMsg {
         ReadClips,   // ptr = a ClipSet, value = ticket: every clip copied into it
         WriteClips,  // ptr = a ClipSet, value = ticket: every clip swapped for its own,
                      // nothing playing, nothing to take back
+        EditClip,    // part, slot, ptr = a ClipEdit, value = launch if stopped
         Resume,      // d0 = for each part four bits, the slot it plays again + 1 (0: none), as a
                      // whole number: a pause ends, from the top of a bar, at once if nothing plays
         Quantise,    // value = on: Space and overdubs pull onsets toward the sixteenths
@@ -87,6 +89,7 @@ struct StudioMsg {
                      // slot: bit 0 muted, bit 1 soloed (see VoiceView)
         DropLayer,   // part, value = a layer: it goes from every loop of the part (a loop left
                      // with nothing goes too), each change kept for Ctrl+Z
+        TakeOnHit,   // part, empty slot, value = beats from the first live onset
     };
     Kind kind = ToPart;
     int8_t part = 0;
@@ -159,6 +162,30 @@ public:
     // and leaves the studio's old ones in it, to be freed off the audio thread.
     bool readClips(ClipSet &out);
     bool writeClips(ClipSet &in);
+    // Replace a slot between audio blocks if it still matches expected.
+    // A clip with no events clears the slot. Launch starts an idle part.
+    struct RecentDrums {
+        static constexpr double beats = 16;
+        struct Hit {
+            size_t index;
+            double beat;
+            Command c;
+        };
+        std::array<Hit, kClipEvents> hits;
+        size_t count = 0;
+        size_t head = 0;
+        uint64_t revision = 0, subscription = 0;
+        double anchors[kClipSlots] = {};
+    };
+    // A zero subscription disables publishing until the editor reopens.
+    void watchRecentDrums(uint64_t subscription) { m_recentDrumSubscription.store(subscription, std::memory_order_relaxed); }
+    bool fetchRecentDrums() { return m_recentDrums->fetch(); }
+    const RecentDrums &recentDrums() const { return m_recentDrums->front(); }
+
+    bool editClip(int part, int slot, const ClipSet::Clip &expected, const ClipSet::Clip &replacement,
+                  bool launch, bool keepPhase = false, const RecentDrums *capture = nullptr);
+    // Compare musical content, ignoring the live anchor and overdub replay delay.
+    static bool sameClip(const ClipSet::Clip &a, const ClipSet::Clip &b);
 
     // Interleaved stereo. Audio thread only.
     void render(float *interleaved, int frames);
@@ -252,6 +279,7 @@ public:
     struct Stems;
 
 private:
+    struct ClipEdit;
     void renderStems(const float *mixL, const float *mixR, int n);
     void apply(const StudioMsg &m);
     void drain();
@@ -272,7 +300,11 @@ private:
     std::atomic<std::thread::id> m_renderer{};
     std::atomic<int32_t> m_exchanged{0};
     int32_t m_ticket = 0;
+    std::mutex m_clipEditLock;
+    std::unique_ptr<ClipEdit> m_clipEdit;
     TripleBuffer<StudioView> m_views;
+    std::unique_ptr<TripleBuffer<RecentDrums>> m_recentDrums;
+    std::atomic<uint64_t> m_recentDrumSubscription{0};
 
     float m_scope[kScopeSize] = {};
     std::atomic<uint32_t> m_scopeWrite{0};

@@ -81,6 +81,10 @@ HEADERS += \
     src/session.h \
     src/settings.h \
     src/songfile.h \
+    src/rotation.h \
+    src/rotationclip.h \
+    src/rotationfile.h \
+    src/rotationeditor.h \
     src/studio.h \
     src/surface.h \
     src/theme.h \
